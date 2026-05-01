@@ -1,0 +1,21 @@
+{
+  "name": "expo-fr-backend",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch src/server.js",
+    "start": "node src/server.js",
+    "seed": "node src/seed.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "mongodb": "^6.15.0",
+    "nodemailer": "^8.0.7",
+    "ollama": "^0.5.14",
+    "qrcode": "^1.5.4"
+  }
+}

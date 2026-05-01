@@ -1,0 +1,79 @@
+services:
+  mongo:
+    image: mongo:7
+    container_name: expo-fr-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: expo-fr-ollama
+    profiles: ["ai"]
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: expo-fr-backend
+    restart: unless-stopped
+    env_file:
+      - ./.env
+    environment:
+      - NODE_ENV=production
+      - PORT=4000
+      - MONGODB_URI=mongodb://mongo:27017/expo-fr
+      - OLLAMA_HOST=${OLLAMA_HOST:-http://ollama:11434}
+      - GSDK_SIDECAR_URL=http://gsdk-sidecar:4500
+      - GSDK_GATEWAY=${GSDK_GATEWAY:-}
+      - GSDK_USE_SSL=${GSDK_USE_SSL:-false}
+      - GSDK_DEVICE_PORT=${GSDK_DEVICE_PORT:-51211}
+    depends_on:
+      mongo:
+        condition: service_started
+      ollama:
+        condition: service_started
+        required: false
+      gsdk-sidecar:
+        condition: service_started
+        required: false
+    ports:
+      - "4000:4000"
+
+  frontend:
+    build:
+      context: ./frontend
+    container_name: expo-fr-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    command: ["npm", "run", "preview"]
+    ports:
+      - "5173:5173"
+
+  gsdk-sidecar:
+    build:
+      context: .
+      dockerfile: gsdk-sidecar/Dockerfile
+    container_name: expo-fr-gsdk-sidecar
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - PORT=4500
+      - GSDK_ROOT=/opt/gsdk/g-sdk-1.9.0/client/node
+      - GSDK_GATEWAY=${GSDK_GATEWAY:-}
+      - GSDK_USE_SSL=${GSDK_USE_SSL:-false}
+      - GSDK_DEVICE_PORT=${GSDK_DEVICE_PORT:-51211}
+    ports:
+      - "4500:4500"
+
+volumes:
+  mongo_data:
+  ollama_data:
