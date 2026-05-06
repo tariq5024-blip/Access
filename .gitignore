@@ -3,3 +3,6 @@ node_modules/
 backend/.env
 frontend/dist/
 *.log
+# Visitor QR PNG + contact.json (generated at runtime; keep folder via .gitkeep)
+data/visitor-qr-codes/**
+!data/visitor-qr-codes/.gitkeep

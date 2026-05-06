@@ -687,7 +687,11 @@ proto.user.UserSetting.toObject = function(includeInstance, msg) {
     fingerauthmode: jspb.Message.getFieldWithDefault(msg, 3, 0),
     cardauthmode: jspb.Message.getFieldWithDefault(msg, 4, 0),
     idauthmode: jspb.Message.getFieldWithDefault(msg, 5, 0),
-    securitylevel: jspb.Message.getFieldWithDefault(msg, 6, 0)
+    securitylevel: jspb.Message.getFieldWithDefault(msg, 6, 0),
+    faceauthextmode: jspb.Message.getFieldWithDefault(msg, 7, 0),
+    fingerauthextmode: jspb.Message.getFieldWithDefault(msg, 8, 0),
+    cardauthextmode: jspb.Message.getFieldWithDefault(msg, 9, 0),
+    idauthextmode: jspb.Message.getFieldWithDefault(msg, 10, 0)
   };
 
   if (includeInstance) {
@@ -747,6 +751,22 @@ proto.user.UserSetting.deserializeBinaryFromReader = function(msg, reader) {
     case 6:
       var value = /** @type {number} */ (reader.readUint32());
       msg.setSecuritylevel(value);
+      break;
+    case 7:
+      var value = /** @type {number} */ (reader.readUint32());
+      msg.setFaceauthextmode(value);
+      break;
+    case 8:
+      var value = /** @type {number} */ (reader.readUint32());
+      msg.setFingerauthextmode(value);
+      break;
+    case 9:
+      var value = /** @type {number} */ (reader.readUint32());
+      msg.setCardauthextmode(value);
+      break;
+    case 10:
+      var value = /** @type {number} */ (reader.readUint32());
+      msg.setIdauthextmode(value);
       break;
     default:
       reader.skipField();
@@ -816,6 +836,34 @@ proto.user.UserSetting.serializeBinaryToWriter = function(message, writer) {
   if (f !== 0) {
     writer.writeUint32(
       6,
+      f
+    );
+  }
+  f = message.getFaceauthextmode();
+  if (f !== 0) {
+    writer.writeUint32(
+      7,
+      f
+    );
+  }
+  f = message.getFingerauthextmode();
+  if (f !== 0) {
+    writer.writeUint32(
+      8,
+      f
+    );
+  }
+  f = message.getCardauthextmode();
+  if (f !== 0) {
+    writer.writeUint32(
+      9,
+      f
+    );
+  }
+  f = message.getIdauthextmode();
+  if (f !== 0) {
+    writer.writeUint32(
+      10,
       f
     );
   }
@@ -909,6 +957,66 @@ proto.user.UserSetting.prototype.getSecuritylevel = function() {
 /** @param {number} value */
 proto.user.UserSetting.prototype.setSecuritylevel = function(value) {
   jspb.Message.setField(this, 6, value);
+};
+
+
+/**
+ * optional uint32 faceAuthExtMode = 7;
+ * @return {number}
+ */
+proto.user.UserSetting.prototype.getFaceauthextmode = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 7, 0));
+};
+
+
+/** @param {number} value */
+proto.user.UserSetting.prototype.setFaceauthextmode = function(value) {
+  jspb.Message.setField(this, 7, value);
+};
+
+
+/**
+ * optional uint32 fingerAuthExtMode = 8;
+ * @return {number}
+ */
+proto.user.UserSetting.prototype.getFingerauthextmode = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 8, 0));
+};
+
+
+/** @param {number} value */
+proto.user.UserSetting.prototype.setFingerauthextmode = function(value) {
+  jspb.Message.setField(this, 8, value);
+};
+
+
+/**
+ * optional uint32 cardAuthExtMode = 9;
+ * @return {number}
+ */
+proto.user.UserSetting.prototype.getCardauthextmode = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 9, 0));
+};
+
+
+/** @param {number} value */
+proto.user.UserSetting.prototype.setCardauthextmode = function(value) {
+  jspb.Message.setField(this, 9, value);
+};
+
+
+/**
+ * optional uint32 IDAuthExtMode = 10;
+ * @return {number}
+ */
+proto.user.UserSetting.prototype.getIdauthextmode = function() {
+  return /** @type {number} */ (jspb.Message.getFieldWithDefault(this, 10, 0));
+};
+
+
+/** @param {number} value */
+proto.user.UserSetting.prototype.setIdauthextmode = function(value) {
+  jspb.Message.setField(this, 10, value);
 };
 
 

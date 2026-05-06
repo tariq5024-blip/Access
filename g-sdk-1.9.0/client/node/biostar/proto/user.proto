@@ -73,6 +73,11 @@ message UserSetting {
   uint32 cardAuthMode = 4;
   uint32 IDAuthMode = 5;
   uint32 securityLevel = 6;
+  // BioStation 3 / FaceStation F2 — see user.md (faceAuthExtMode, …). Required for per-user face-only identify.
+  uint32 faceAuthExtMode = 7;
+  uint32 fingerAuthExtMode = 8;
+  uint32 cardAuthExtMode = 9;
+  uint32 IDAuthExtMode = 10;
 }
 
 message UserInfo {

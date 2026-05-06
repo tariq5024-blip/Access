@@ -1,7 +1,7 @@
 // GENERATED CODE -- DO NOT EDIT!
 
 'use strict';
-var grpc = require('grpc');
+var grpc = require('@grpc/grpc-js');
 var connect_pb = require('./connect_pb.js');
 var device_pb = require('./device_pb.js');
 var err_pb = require('./err_pb.js');
@@ -383,7 +383,7 @@ function deserialize_connect_SubscribeStatusRequest(buffer_arg) {
 
 var ConnectService = exports.ConnectService = {
   connect: {
-    path: '/connect.Connect/Connect',
+    path: '/gsdk.connect.Connect/Connect',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.ConnectRequest,
@@ -394,7 +394,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_ConnectResponse,
   },
   addAsyncConnection: {
-    path: '/connect.Connect/AddAsyncConnection',
+    path: '/gsdk.connect.Connect/AddAsyncConnection',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.AddAsyncConnectionRequest,
@@ -405,7 +405,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_AddAsyncConnectionResponse,
   },
   deleteAsyncConnection: {
-    path: '/connect.Connect/DeleteAsyncConnection',
+    path: '/gsdk.connect.Connect/DeleteAsyncConnection',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.DeleteAsyncConnectionRequest,
@@ -416,7 +416,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_DeleteAsyncConnectionResponse,
   },
   setAcceptFilter: {
-    path: '/connect.Connect/SetAcceptFilter',
+    path: '/gsdk.connect.Connect/SetAcceptFilter',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.SetAcceptFilterRequest,
@@ -427,7 +427,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_SetAcceptFilterResponse,
   },
   getAcceptFilter: {
-    path: '/connect.Connect/GetAcceptFilter',
+    path: '/gsdk.connect.Connect/GetAcceptFilter',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.GetAcceptFilterRequest,
@@ -438,7 +438,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_GetAcceptFilterResponse,
   },
   getPendingList: {
-    path: '/connect.Connect/GetPendingList',
+    path: '/gsdk.connect.Connect/GetPendingList',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.GetPendingListRequest,
@@ -449,7 +449,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_GetPendingListResponse,
   },
   getDeviceList: {
-    path: '/connect.Connect/GetDeviceList',
+    path: '/gsdk.connect.Connect/GetDeviceList',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.GetDeviceListRequest,
@@ -460,7 +460,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_GetDeviceListResponse,
   },
   disconnect: {
-    path: '/connect.Connect/Disconnect',
+    path: '/gsdk.connect.Connect/Disconnect',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.DisconnectRequest,
@@ -471,7 +471,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_DisconnectResponse,
   },
   disconnectAll: {
-    path: '/connect.Connect/DisconnectAll',
+    path: '/gsdk.connect.Connect/DisconnectAll',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.DisconnectAllRequest,
@@ -482,7 +482,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_DisconnectAllResponse,
   },
   searchDevice: {
-    path: '/connect.Connect/SearchDevice',
+    path: '/gsdk.connect.Connect/SearchDevice',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.SearchDeviceRequest,
@@ -493,7 +493,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_SearchDeviceResponse,
   },
   setConnectionMode: {
-    path: '/connect.Connect/SetConnectionMode',
+    path: '/gsdk.connect.Connect/SetConnectionMode',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.SetConnectionModeRequest,
@@ -504,7 +504,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_SetConnectionModeResponse,
   },
   setConnectionModeMulti: {
-    path: '/connect.Connect/SetConnectionModeMulti',
+    path: '/gsdk.connect.Connect/SetConnectionModeMulti',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.SetConnectionModeMultiRequest,
@@ -515,7 +515,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_SetConnectionModeMultiResponse,
   },
   enableSSL: {
-    path: '/connect.Connect/EnableSSL',
+    path: '/gsdk.connect.Connect/EnableSSL',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.EnableSSLRequest,
@@ -526,7 +526,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_EnableSSLResponse,
   },
   enableSSLMulti: {
-    path: '/connect.Connect/EnableSSLMulti',
+    path: '/gsdk.connect.Connect/EnableSSLMulti',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.EnableSSLMultiRequest,
@@ -537,7 +537,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_EnableSSLMultiResponse,
   },
   disableSSL: {
-    path: '/connect.Connect/DisableSSL',
+    path: '/gsdk.connect.Connect/DisableSSL',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.DisableSSLRequest,
@@ -548,7 +548,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_DisableSSLResponse,
   },
   disableSSLMulti: {
-    path: '/connect.Connect/DisableSSLMulti',
+    path: '/gsdk.connect.Connect/DisableSSLMulti',
     requestStream: false,
     responseStream: false,
     requestType: connect_pb.DisableSSLMultiRequest,
@@ -559,7 +559,7 @@ var ConnectService = exports.ConnectService = {
     responseDeserialize: deserialize_connect_DisableSSLMultiResponse,
   },
   subscribeStatus: {
-    path: '/connect.Connect/SubscribeStatus',
+    path: '/gsdk.connect.Connect/SubscribeStatus',
     requestStream: false,
     responseStream: true,
     requestType: connect_pb.SubscribeStatusRequest,

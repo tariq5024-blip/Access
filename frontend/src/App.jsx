@@ -1,5 +1,5 @@
 import {
-  useState, useEffect, useRef, useMemo, useCallback,
+  useState, useEffect, useLayoutEffect, useRef, useMemo, useCallback,
   createContext, useContext, Fragment
 } from "react";
 import {
@@ -14,7 +14,7 @@ import {
    ───────────────────────────────────────────────────────────────────────
    React 18 · Vite · MongoDB 7 · Node 18 · G-SDK 1.7.2
    Ollama ARIA · Claude Vision · Docker · Nginx
-   Zero mock data · Full RBAC · Offline sync · WebSocket
+   Full RBAC · Offline sync · WebSocket
 ═══════════════════════════════════════════════════════════════════════ */
 
 // ── API Base ──────────────────────────────────────────────────────────
@@ -97,6 +97,7 @@ const api = {
 
   // health
   health: () => apiFetch("/health"),
+  gsdkDiagnostics: () => apiFetch("/gsdk/diagnostics"),
 
   // employees
   employees:       p => apiFetch(`/employees?${new URLSearchParams(p)}`),
@@ -104,6 +105,8 @@ const api = {
   empCreate:       b  => apiFetch("/employees",           { method:"POST", body:JSON.stringify(b) }),
   empUpdate:       (id,b) => apiFetch(`/employees/${id}`, { method:"PUT",  body:JSON.stringify(b) }),
   empDelete:       id => apiFetch(`/employees/${id}`,     { method:"DELETE" }),
+  empSyncFace:     id => apiFetch(`/employees/${id}/sync-face`, { method: "POST" }),
+  empLiveEnroll:   id => apiFetch(`/employees/${id}/live-enroll`, { method: "POST" }),
   empFootprint:    id => apiFetch(`/employees/${id}/footprint`),
   empBulkImport:   b  => apiFetch("/employees/bulk",      { method:"POST", body:JSON.stringify(b) }),
 
@@ -127,7 +130,6 @@ const api = {
   logs:      p  => apiFetch(`/logs?${new URLSearchParams(p)}`),
   logStats:  () => apiFetch("/logs/stats"),
   logSearch: p  => apiFetch(`/logs/search?${new URLSearchParams(p)}`),
-  logSimUnknownDenied: () => apiFetch("/logs/simulate-unknown-denied", { method:"POST" }),
 
   // enrollment & AI
   analyzePhoto:  b => apiFetch("/enrollment/analyze",   { method:"POST", body:JSON.stringify(b) }),
@@ -164,6 +166,12 @@ const api = {
 
   // export
   exportData: b => apiFetch("/export/generate", { method:"POST", body:JSON.stringify(b) }),
+  backupDownload: () => apiFetch("/settings/backup/download"),
+  backupRestore: (rawText) => apiFetch("/settings/backup/restore", {
+    method:"POST",
+    headers:{ "Content-Type":"text/plain" },
+    body: rawText
+  }),
 
   // locations
   buildings:      () => apiFetch("/locations/buildings"),
@@ -183,10 +191,13 @@ const api = {
   adminDelete:    id => apiFetch(`/superadmin/accounts/${id}`,    { method:"DELETE" }),
   smtpSettings:   () => apiFetch("/settings/smtp"),
   smtpSave:       b => apiFetch("/settings/smtp", { method:"PUT", body:JSON.stringify(b) }),
-  resetApplication: b => apiFetch("/settings/reset-application", { method:"POST", body:JSON.stringify(b) }),
+  centralApiSettings: () => apiFetch("/settings/central-api"),
+  centralApiSave: b => apiFetch("/settings/central-api", { method:"PUT", body:JSON.stringify(b) }),
+  centralApiSyncNow: () => apiFetch("/settings/central-api/sync-now", { method:"POST" }),
 
   // sync
   syncAll:     () => apiFetch("/sync/all",         { method:"POST" }),
+  pullEvents:  () => apiFetch("/sync/pull-events", { method:"POST" }),
   offlineLogs: () => apiFetch("/sync/recovered"),
 
   // credentials
@@ -209,22 +220,50 @@ const can = (role, page) => {
   return false;
 };
 
+const APP_PAGE_IDS = new Set([
+  "dashboard","monitor","logs","devices","setup","models","credentials",
+  "employees","enrollment","visitors","footprints","alerts","threats","sync",
+  "reports","export","locations","superadmin","settings","ai","ai_insights",
+]);
+
+function parseHashPage() {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.location.hash.replace(/^#\/?/, "").split(/[?&#]/)[0].trim();
+    if (raw && APP_PAGE_IDS.has(raw)) return raw;
+  } catch {}
+  return null;
+}
+
+function hashForPage(p) {
+  return `#/${p}`;
+}
+
+const normRole = (u) => String(u?.role ?? "").trim().toLowerCase();
+
+/** Aligns with main content gate (sidebar uses superadmin bypass separately). */
+function allowedPage(user, p) {
+  if (!user) return false;
+  const r = normRole(user);
+  return can(r, p) || r === "superadmin" || p === "dashboard";
+}
+
 // ── Design tokens ─────────────────────────────────────────────────────
 const TH = {
   // backgrounds
-  bg:      "#090f1d",
-  surface: "#101b2f",
-  card:    "#15243b",
-  hover:   "#1a2b47",
-  navBg:   "#0d1829",
+  bg:      "#101a2f",
+  surface: "#16243d",
+  card:    "#1c2f4e",
+  hover:   "#243b60",
+  navBg:   "#14243d",
 
   // borders
-  border:  "#223754",
-  borderB: "#335178",
+  border:  "#304a6e",
+  borderB: "#41638f",
 
   // text
   text:    "#eef4ff",
-  muted:   "#9ab3d1",
+  muted:   "#c2d3e8",
   faint:   "#223754",
 
   // brand
@@ -316,6 +355,19 @@ button{cursor:pointer}
 }
 .ai-nav-icon{
   animation:aiNavIconPulse 2.8s ease-in-out infinite;
+}
+.icon-chip{
+  width:26px;height:26px;display:inline-flex;align-items:center;justify-content:center;
+  border-radius:8px;
+  border:1px solid rgba(145,174,214,.22);
+  background:linear-gradient(180deg, rgba(160,198,245,.16), rgba(160,198,245,.04));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.12), 0 4px 10px rgba(2,8,20,.25);
+}
+.icon-chip-lg{
+  width:34px;height:34px;border-radius:10px;font-size:17px;
+  border:1px solid rgba(145,174,214,.24);
+  background:linear-gradient(180deg, rgba(160,198,245,.18), rgba(160,198,245,.06));
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.14), 0 6px 14px rgba(2,8,20,.28);
 }
 @keyframes aiNavGlowPulse{
   0%,100%{opacity:.26}
@@ -1012,10 +1064,34 @@ const useToast = () => useContext(ToastCtx);
 // ── Hooks ──────────────────────────────────────────────────────────────
 
 function useOnline() {
-  const [on, setOn] = useState(navigator.onLine);
+  const [on, setOn] = useState(true);
   useEffect(() => {
-    window.addEventListener("online",  () => setOn(true));
-    window.addEventListener("offline", () => setOn(false));
+    let alive = true;
+    let t = null;
+    const check = async () => {
+      try {
+        const c = new AbortController();
+        const timeout = setTimeout(() => c.abort(), 2500);
+        const res = await fetch(`${BASE}/health`, { method: "GET", cache: "no-store", signal: c.signal });
+        clearTimeout(timeout);
+        if (alive) setOn(res.ok);
+      } catch {
+        if (alive) setOn(false);
+      }
+    };
+    const onStateChange = () => { check().catch(() => {}); };
+    check().catch(() => {});
+    t = setInterval(() => { check().catch(() => {}); }, 10000);
+    window.addEventListener("focus", onStateChange);
+    window.addEventListener("online", onStateChange);
+    window.addEventListener("offline", onStateChange);
+    return () => {
+      alive = false;
+      clearInterval(t);
+      window.removeEventListener("focus", onStateChange);
+      window.removeEventListener("online", onStateChange);
+      window.removeEventListener("offline", onStateChange);
+    };
   }, []);
   return on;
 }
@@ -1042,16 +1118,26 @@ function useWS(handler) {
   useEffect(() => { hRef.current = handler; }, [handler]);
 
   useEffect(() => {
+    const wsBase = WS.split("?")[0];
     function connect() {
       try {
-        const sock = new WebSocket(WS);
+        clearTimeout(tmr.current);
+        const tok = getToken();
+        if (!tok) {
+          tmr.current = setTimeout(connect, 1200);
+          return;
+        }
+        const url = `${wsBase}?token=${encodeURIComponent(tok)}`;
+        const sock = new WebSocket(url);
         ws.current = sock;
         sock.onmessage = e => {
           try { hRef.current(JSON.parse(e.data)); } catch {}
         };
-        sock.onclose = () => { tmr.current = setTimeout(connect, 3000); };
+        sock.onclose = () => { tmr.current = setTimeout(connect, 2800); };
         sock.onerror = () => sock.close();
-      } catch {}
+      } catch {
+        tmr.current = setTimeout(connect, 3000);
+      }
     }
     connect();
     return () => { clearTimeout(tmr.current); ws.current?.close(); };
@@ -1073,9 +1159,215 @@ function useFetch(fn, deps = [], init = null) {
 }
 
 // ── Formatters ────────────────────────────────────────────────────────
-const fT   = d => d ? new Date(d).toLocaleTimeString("en-GB",{hour12:false,hour:"2-digit",minute:"2-digit",second:"2-digit"}) : "—";
-const fD   = d => d ? new Date(d).toLocaleDateString("en-GB",{day:"2-digit",month:"2-digit",year:"2-digit"}) : "—";
-const fDT  = d => d ? `${new Date(d).toLocaleDateString("en-GB",{day:"2-digit",month:"2-digit",year:"2-digit"})} ${new Date(d).toLocaleTimeString("en-GB",{hour12:false,hour:"2-digit",minute:"2-digit"})}` : "—";
+const safeDate = (d) => {
+  if (d == null || d === "") return null;
+  const t = new Date(d);
+  return Number.isNaN(t.getTime()) ? null : t;
+};
+/** Mongo/API logs may store time as timestamp, ts, or createdAt only. */
+const logEventTime = (l) => (l && (l.timestamp ?? l.ts ?? l.createdAt)) ?? null;
+
+/** Asia/Dubai calendar day — keep in sync with backend `dubaiDayStartEnd`. */
+function dubaiDayStartEndJs(now = new Date()) {
+  const ymd = now.toLocaleDateString("en-CA", { timeZone: "Asia/Dubai" });
+  const start = new Date(`${ymd}T00:00:00+04:00`);
+  const end = new Date(start.getTime() + 86400000);
+  return { start, end };
+}
+
+function logEventTypeUpper(l) {
+  return String(l?.eventType || "").toUpperCase();
+}
+
+/** Same semantics as Mongo `buildAccessLogsMongoFilter` granted/denied clause. */
+function logRowMatchesGrantedClause(l, wantGranted) {
+  const g = l?.accessGranted ?? l?.granted;
+  const et = logEventTypeUpper(l);
+  if (wantGranted) {
+    if (g === true) return true;
+    if (et === "ACCESS_GRANTED") return true;
+    return false;
+  }
+  if (g === false) return true;
+  if (et === "ACCESS_DENIED") return true;
+  return false;
+}
+
+function logRowMatchesUnknownDeniedPattern(l) {
+  if (!logRowMatchesGrantedClause(l, false)) return false;
+  const id = String(l?.employeeId || "").trim();
+  const nm = String(l?.employeeName || "").trim();
+  const name = String(l?.name || "").trim();
+  if (/^UNKNOWN-/i.test(id) || /^UNKNOWN-/i.test(nm) || /^UNKNOWN-/i.test(name)) return true;
+  if (/^Unknown$/i.test(nm) || /^Unknown$/i.test(name)) return true;
+  return false;
+}
+
+function logRowMatchesTodayDubai(l) {
+  const { start, end } = dubaiDayStartEndJs();
+  const t = logEventTime(l);
+  if (!t) return false;
+  const d = new Date(t);
+  if (Number.isNaN(d.getTime())) return false;
+  return d >= start && d < end;
+}
+
+function logRowMatchesDubaiDateRange(l, fromDate, toDate) {
+  if (!fromDate && !toDate) return true;
+  const t = logEventTime(l);
+  if (!t) return false;
+  const d = new Date(t);
+  if (Number.isNaN(d.getTime())) return false;
+  const parseYmdAtDubaiStart = (ymd) => {
+    if (!ymd || !/^\d{4}-\d{2}-\d{2}$/.test(ymd)) return null;
+    const dt = new Date(`${ymd}T00:00:00+04:00`);
+    return Number.isNaN(dt.getTime()) ? null : dt;
+  };
+  const start = parseYmdAtDubaiStart(fromDate);
+  const toStart = parseYmdAtDubaiStart(toDate);
+  const end = toStart ? new Date(toStart.getTime() + 86400000) : null;
+  if (start && d < start) return false;
+  if (end && d >= end) return false;
+  return true;
+}
+
+function logRowMatchesSearchLoose(l, search) {
+  const q = String(search || "").trim().toLowerCase();
+  if (!q) return true;
+  const fields = [l?.employeeName, l?.name, l?.employeeId, l?.zone, l?.authMode].map((x) =>
+    String(x ?? "").toLowerCase()
+  );
+  return fields.some((f) => f.includes(q));
+}
+
+/** WebSocket / poll extras merged on page 1 must match GET /api/logs query params. */
+function liveLogMatchesFetchParams(l, { filter, todayOnly, unknownDeniedOnly, search, fromDate, toDate }) {
+  if (String(l?.eventType || "").toUpperCase() === "ENROLLMENT") return false;
+  if (search && !logRowMatchesSearchLoose(l, search)) return false;
+  if (todayOnly && !logRowMatchesTodayDubai(l)) return false;
+  if (!logRowMatchesDubaiDateRange(l, fromDate, toDate)) return false;
+  if (unknownDeniedOnly) {
+    if (!logRowMatchesUnknownDeniedPattern(l)) return false;
+    if (filter === "granted") return false;
+    return true;
+  }
+  if (filter === "all") return true;
+  if (filter === "granted") return logRowMatchesGrantedClause(l, true);
+  if (filter === "denied") return logRowMatchesGrantedClause(l, false);
+  return true;
+}
+
+function accessLogAiInsights(rows = []) {
+  const safeRows = Array.isArray(rows) ? rows : [];
+  const deniedRows = safeRows.filter((l) => logRowMatchesGrantedClause(l, false));
+  const deniedRate = safeRows.length ? (deniedRows.length / safeRows.length) * 100 : 0;
+  const riskLevel = deniedRate >= 45 ? "high" : deniedRate >= 25 ? "medium" : "low";
+  const unknownDeniedRows = deniedRows.filter((l) => logRowMatchesUnknownDeniedPattern(l));
+  const zoneDeniedMap = new Map();
+  const identityDeniedMap = new Map();
+  for (const l of deniedRows) {
+    const z = String(l?.zone || "Unassigned").trim() || "Unassigned";
+    zoneDeniedMap.set(z, (zoneDeniedMap.get(z) || 0) + 1);
+    const who = String(l?.employeeName || l?.name || l?.employeeId || "Unknown").trim() || "Unknown";
+    identityDeniedMap.set(who, (identityDeniedMap.get(who) || 0) + 1);
+  }
+  const topDeniedZone = [...zoneDeniedMap.entries()].sort((a, b) => b[1] - a[1])[0] || null;
+  const topDeniedIdentity = [...identityDeniedMap.entries()].sort((a, b) => b[1] - a[1])[0] || null;
+  const hotWindowMs = 15 * 60 * 1000;
+  const now = Date.now();
+  const recentUnknownDenied = unknownDeniedRows.filter((l) => {
+    const t = new Date(logEventTime(l) || 0).getTime();
+    return Number.isFinite(t) && now - t <= hotWindowMs;
+  }).length;
+  const summary =
+    riskLevel === "high"
+      ? "High denial pressure detected. Prioritize device health checks and identity sync for affected zones."
+      : riskLevel === "medium"
+        ? "Moderate anomaly pattern. Monitor repeated denials and verify policy mappings."
+        : "Access behavior looks stable for the current filter window.";
+  return {
+    total: safeRows.length,
+    denied: deniedRows.length,
+    deniedRate,
+    riskLevel,
+    summary,
+    unknownDenied: unknownDeniedRows.length,
+    recentUnknownDenied,
+    topDeniedZone,
+    topDeniedIdentity
+  };
+}
+
+/** Merge two copies of the same access event (e.g. WS vs REST) — keep non-empty HR fields from either. */
+function mergeAccessLogSnapshots(a, b) {
+  if (!a) return { ...b };
+  if (!b) return { ...a };
+  const out = { ...a };
+  const preferredKeys = new Set([
+    "employeeName",
+    "name",
+    "department",
+    "dept",
+    "designation",
+    "division",
+    "cardId",
+    "cardNo",
+    "zone",
+    "authMode",
+    "photo",
+    "jpgimage",
+    "enrollmentPhoto",
+    "enrolledPhoto"
+  ]);
+  const looksLikeNumericId = (v) => /^\d+$/.test(String(v ?? "").trim());
+  const looksUnknown = (v) => /^unknown\b/i.test(String(v ?? "").trim());
+  const textLen = (v) => String(v ?? "").trim().length;
+  for (const k of Object.keys(b)) {
+    const v = b[k];
+    const o = out[k];
+    const empty = o === undefined || o === null || o === "";
+    if (empty && v !== undefined && v !== null && v !== "") out[k] = v;
+    if (!preferredKeys.has(k)) continue;
+    if (v === undefined || v === null || v === "") continue;
+    // Prefer richer identity/profile fields from enriched REST rows over raw WS snapshots.
+    if (k === "employeeName" || k === "name") {
+      if (looksLikeNumericId(o) && !looksLikeNumericId(v)) {
+        out[k] = v;
+        continue;
+      }
+      if (looksUnknown(o) && !looksUnknown(v)) {
+        out[k] = v;
+        continue;
+      }
+      if (textLen(v) > textLen(o || "")) {
+        out[k] = v;
+        continue;
+      }
+    }
+    if ((k === "photo" || k === "jpgimage" || k === "enrollmentPhoto" || k === "enrolledPhoto") && textLen(v) > textLen(o || "")) {
+      out[k] = v;
+      continue;
+    }
+    if (empty) out[k] = v;
+  }
+  return out;
+}
+const fT   = d => {
+  const t = safeDate(d);
+  return t ? t.toLocaleTimeString("en-GB",{hour12:false,hour:"2-digit",minute:"2-digit",second:"2-digit"}) : "—";
+};
+const fD   = d => {
+  const t = safeDate(d);
+  return t ? t.toLocaleDateString("en-GB",{day:"2-digit",month:"2-digit",year:"2-digit"}) : "—";
+};
+const fDT  = d => {
+  const t = safeDate(d);
+  return t ? `${t.toLocaleDateString("en-GB",{day:"2-digit",month:"2-digit",year:"2-digit"})} ${t.toLocaleTimeString("en-GB",{hour12:false,hour:"2-digit",minute:"2-digit"})}` : "—";
+};
+const fDTS = d => {
+  const t = safeDate(d);
+  return t ? `${t.toLocaleDateString("en-GB",{day:"2-digit",month:"2-digit",year:"2-digit"})} ${t.toLocaleTimeString("en-GB",{hour12:false,hour:"2-digit",minute:"2-digit",second:"2-digit"})}` : "—";
+};
 const fRel = d => {
   if (!d) return "Never";
   const s = (Date.now()-new Date(d))/1000;
@@ -1085,6 +1377,21 @@ const fRel = d => {
   return `${~~(s/86400)}d ago`;
 };
 const fNum = n => n == null ? "—" : Number(n).toLocaleString();
+/** Device `enrolled` is optional and is not filled from Suprema today — do not treat missing as "0 users". */
+const deviceReaderUserDisplay = (d) => {
+  const v = d?.enrolled;
+  if (v === undefined || v === null) return "—";
+  return fNum(v);
+};
+const formatProcUptime = (sec) => {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+};
 const fDur = (from, to = Date.now()) => {
   if (!from) return "—";
   const sec = Math.max(0, Math.floor((new Date(to) - new Date(from)) / 1000));
@@ -1128,13 +1435,13 @@ function Badge({ color = "gray", children, dot, sm }) {
 function stBadge(s) {
   if (!s) return <Badge color="gray">—</Badge>;
   const map = {
-    online:"green",offline:"gray",warning:"amber",active:"green",
+    online:"green",connected:"green",offline:"gray",warning:"amber",active:"green",
     inactive:"gray",suspended:"red","checked-in":"green",
     "checked-out":"gray",expected:"blue",resolved:"green",
     reviewing:"amber",open:"red",critical:"red",high:"amber",
     medium:"blue",low:"gray",
   };
-  const label = { online:"Online",offline:"Offline",warning:"Warning",active:"Active",inactive:"Inactive",suspended:"Suspended","checked-in":"Checked In","checked-out":"Checked Out",expected:"Expected",resolved:"Resolved",reviewing:"Reviewing",open:"Open",critical:"Critical",high:"High",medium:"Medium",low:"Low" };
+  const label = { online:"Online",connected:"Online",offline:"Offline",warning:"Warning",active:"Active",inactive:"Inactive",suspended:"Suspended","checked-in":"Checked In","checked-out":"Checked Out",expected:"Expected",resolved:"Resolved",reviewing:"Reviewing",open:"Open",critical:"Critical",high:"High",medium:"Medium",low:"Low" };
   return <Badge color={map[s]||"gray"} dot>{label[s]||s}</Badge>;
 }
 
@@ -1164,7 +1471,7 @@ function Btn({ children, onClick, v="primary", sz="md", disabled, full, icon, lo
 }
 
 // ── Input ─────────────────────────────────────────────────────────────
-function Input({ value, onChange, placeholder, type="text", disabled, onEnter, onKeyDown, style={}, prefix, suffix }) {
+function Input({ value, onChange, placeholder, type="text", disabled, onEnter, onKeyDown, onBlur, style={}, prefix, suffix }) {
   const focusStyle = { borderColor:TH.blue, boxShadow:`0 0 0 3px ${TH.blueDim}` };
   const base = { width:"100%", padding:"9px 12px", borderRadius:8, fontSize:13, background:TH.card, border:`1px solid ${TH.border}`, color:TH.text, outline:"none", transition:"all .14s", ...style };
   if (prefix || suffix) {
@@ -1175,7 +1482,7 @@ function Input({ value, onChange, placeholder, type="text", disabled, onEnter, o
           onKeyDown={e=>{ onKeyDown?.(e); if (e.key==="Enter") onEnter?.(); }}
           style={{ ...base, paddingLeft:prefix?34:12, paddingRight:suffix?34:12 }}
           onFocus={e=>Object.assign(e.target.style, focusStyle)}
-          onBlur={e=>{ e.target.style.borderColor=TH.border; e.target.style.boxShadow="none"; }}/>
+          onBlur={e=>{ e.target.style.borderColor=TH.border; e.target.style.boxShadow="none"; onBlur?.(e); }}/>
         {suffix && <span style={{ position:"absolute",right:11,color:TH.muted,fontSize:14,pointerEvents:"none" }}>{suffix}</span>}
       </div>
     );
@@ -1185,7 +1492,7 @@ function Input({ value, onChange, placeholder, type="text", disabled, onEnter, o
       onKeyDown={e=>{ onKeyDown?.(e); if (e.key==="Enter") onEnter?.(); }}
       style={base}
       onFocus={e=>Object.assign(e.target.style, focusStyle)}
-      onBlur={e=>{ e.target.style.borderColor=TH.border; e.target.style.boxShadow="none"; }}/>
+      onBlur={e=>{ e.target.style.borderColor=TH.border; e.target.style.boxShadow="none"; onBlur?.(e); }}/>
   );
 }
 
@@ -1200,12 +1507,12 @@ function Textarea({ value, onChange, placeholder, rows=4, style={} }) {
 }
 
 // ── Select ────────────────────────────────────────────────────────────
-function Sel({ value, onChange, options, disabled, style={} }) {
+function Sel({ value, onChange, options, disabled, onBlur, style={} }) {
   return (
     <select value={value??""} onChange={onChange} disabled={disabled}
       style={{ width:"100%",padding:"9px 12px",borderRadius:8,fontSize:13,background:TH.card,border:`1px solid ${TH.border}`,color:TH.text,outline:"none",cursor:disabled?"not-allowed":"pointer",...style }}
       onFocus={e=>{ e.target.style.borderColor=TH.blue; }}
-      onBlur={e=>{ e.target.style.borderColor=TH.border; }}>
+      onBlur={e=>{ e.target.style.borderColor=TH.border; onBlur?.(e); }}>
       {(options||[]).map(o=><option key={o.value??o} value={o.value??o}>{o.label??o}</option>)}
     </select>
   );
@@ -1227,7 +1534,7 @@ function Toggle({ value, onChange, label }) {
 function Field({ label, children, hint, required, error }) {
   return (
     <div>
-      {label&&<label style={{ display:"block",fontSize:11,fontWeight:600,color:error?TH.red:TH.muted,marginBottom:5,textTransform:"uppercase",letterSpacing:".5px" }}>
+      {label&&<label style={{ display:"block",fontSize:11,fontWeight:error?800:600,color:error?TH.red:TH.muted,marginBottom:5,textTransform:"uppercase",letterSpacing:".5px" }}>
         {label}{required&&<span style={{ color:TH.red,marginLeft:3 }}>*</span>}
       </label>}
       {children}
@@ -1263,7 +1570,7 @@ function StatCard({ icon, label, value, sub, color=TH.blue, trend, onClick }) {
   return (
     <Card pad={18} onClick={onClick} style={{ cursor:onClick?"pointer":"default" }}>
       <div style={{ display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:12 }}>
-        <div style={{ width:42,height:42,borderRadius:11,background:`${color}18`,border:`1px solid ${color}25`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:20 }}>{icon}</div>
+        <div style={{ width:42,height:42,borderRadius:11,background:`linear-gradient(180deg, ${color}24, ${color}12)`,border:`1px solid ${color}38`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:20,boxShadow:`inset 0 1px 0 rgba(255,255,255,.14), 0 8px 16px ${color}26` }}>{icon}</div>
         {trend!=null&&<div style={{ display:"flex",alignItems:"center",gap:3,padding:"3px 8px",borderRadius:20,background:trend>=0?TH.greenDim:TH.redDim }}>
           <span style={{ fontSize:11,fontWeight:700,color:trend>=0?TH.green:TH.red }}>{trend>=0?"↑":"↓"}{Math.abs(trend)}%</span>
         </div>}
@@ -1483,7 +1790,9 @@ function ToastProvider({ children }) {
 }
 
 // ── Chart tooltip style ───────────────────────────────────────────────
-const TT_STYLE = { background:TH.surface, border:`1px solid ${TH.border}`, borderRadius:9, fontSize:12, color:TH.text, boxShadow:TH.shadow };
+const TT_STYLE = { background:TH.surface, border:`1px solid ${TH.border}`, borderRadius:9, fontSize:12, color:"#ffffff", boxShadow:TH.shadow };
+const TT_ITEM_STYLE = { color:"#ffffff" };
+const TT_LABEL_STYLE = { color:"#ffffff" };
 const CHART_COLORS = [TH.blue, TH.green, TH.amber, TH.violet, TH.cyan, TH.pink, TH.red];
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -1590,6 +1899,9 @@ function LoginPage({ onLogin }) {
             <span className="fr-chip"><span style={{ color:TH.blue }}>⟟</span> <b>Mode:</b> Real-time</span>
           </div>
         </div>
+        <div style={{ position:"absolute",bottom:22,left:0,right:0,textAlign:"center",fontSize:10,color:TH.muted,zIndex:1 }}>
+          © Expo City Dubai. All rights reserved.
+        </div>
       </div>
 
       {/* Right login form */}
@@ -1644,15 +1956,6 @@ function LoginPage({ onLogin }) {
                 <Btn type="submit" full loading={busy} sz="lg" disabled={!u.trim() || !p} style={{ position:"relative" }}>
                   <span className="signin-cta">Sign In →</span>
                 </Btn>
-                <div style={{ marginTop:12,fontSize:12,color:TH.muted,textAlign:"center" }}>
-                  Need access help? Contact your system administrator.
-                </div>
-                <div style={{ marginTop:8,textAlign:"center" }}>
-                  <button type="button" onClick={()=>show("Please contact your administrator to reset credentials.","info")}
-                    style={{ background:"none",border:"none",color:TH.blue,cursor:"pointer",fontSize:12,textDecoration:"underline" }}>
-                    Forgot credentials?
-                  </button>
-                </div>
               </div>
             </form>
           </Card>
@@ -1694,7 +1997,6 @@ const NAV = [
   { id:"threats",      icon:"🛡",   label:"Threat Intel",     desc:"AI risk engine" },
   { id:"sync",         icon:"⟳",   label:"Offline Sync",     desc:"Buffer recovery" },
   { s:"AI & Analytics" },
-  { id:"ai",           icon:"🤖",   label:"ARIA AI Chat",     desc:"Ollama assistant",      hl:true },
   { id:"ai_insights",  icon:"🧠",   label:"AI Insights",      desc:"Automated analysis" },
   { id:"reports",      icon:"◪",   label:"Reports",          desc:"Charts & trends" },
   { id:"export",       icon:"⬇",   label:"Export Data",      desc:"Excel / PDF / CSV" },
@@ -1711,8 +2013,8 @@ function Sidebar({ page, onNav, user, open, onToggle, alertCount=0 }) {
   const isSuperadmin = role === "superadmin";
   const sidebarLogo = "/sidebar-logo.png";
   const bColors = { green:TH.green, blue:TH.blue, red:TH.red, amber:TH.amber };
-  const logoWrap = open ? 60 : 44;
-  const logoSize = open ? 50 : 34;
+  const logoWrap = open ? 80 : 54;
+  const logoSize = open ? 68 : 44;
   const [compactHeight, setCompactHeight] = useState(() => (typeof window !== "undefined" ? window.innerHeight < 860 : false));
   useEffect(() => {
     const onResize = () => setCompactHeight(window.innerHeight < 860);
@@ -1720,26 +2022,31 @@ function Sidebar({ page, onNav, user, open, onToggle, alertCount=0 }) {
     return () => window.removeEventListener("resize", onResize);
   }, []);
   return (
-    <aside style={{ width:open?286:66,height:"100vh",minHeight:0,background:"linear-gradient(180deg, rgba(10,18,34,.98), rgba(9,16,30,.98))",borderRight:`1px solid ${TH.blue}35`,display:"flex",flexDirection:"column",flexShrink:0,transition:"width .22s cubic-bezier(.4,0,.2,1)",overflowY:"auto",overflowX:"hidden",position:"relative",zIndex:10,boxShadow:"inset -1px 0 0 rgba(255,255,255,.03), 12px 0 28px rgba(2,8,20,.35)" }}>
+    <aside style={{ width:open?312:72,height:"100vh",minHeight:0,background:"linear-gradient(180deg, rgba(20,36,61,.98), rgba(16,30,51,.98))",display:"flex",flexDirection:"column",flexShrink:0,transition:"width .22s cubic-bezier(.4,0,.2,1)",overflowY:"hidden",overflowX:"hidden",position:"relative",zIndex:10,boxShadow:"12px 0 32px rgba(2,8,20,.22)" }}>
       {/* Logo */}
-      <div style={{ padding:open?"10px 12px":"8px 6px",borderBottom:`1px solid ${TH.blue}25`,display:"flex",alignItems:"center",justifyContent:open?"flex-start":"center",gap:open?8:0,minHeight:54,flexShrink:0 }}>
-        <div style={{ width:logoWrap,height:logoWrap,borderRadius:14,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,boxShadow:`0 0 0 1px rgba(255,255,255,.08), 0 6px 16px rgba(0,0,0,.35)`,background:"radial-gradient(circle at 35% 30%, rgba(255,255,255,.18), rgba(255,255,255,.02) 55%)",border:`1px solid ${TH.border}` }}>
-          <img src={sidebarLogo} alt="Expo City Dubai logo" style={{ width:logoSize,height:logoSize,objectFit:"contain",filter:"none" }} />
+      <div style={{ position:"sticky",top:0,zIndex:3,padding:open?"12px 14px":"10px 8px",display:"flex",alignItems:"center",justifyContent:open?"flex-start":"center",gap:open?10:0,minHeight:open?68:62,flexShrink:0,background:"linear-gradient(180deg, rgba(10,18,34,.99), rgba(10,18,34,.92))",borderBottom:`1px solid ${TH.border}` }}>
+        <div style={{ width:logoWrap,height:logoWrap,borderRadius:16,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,background:"radial-gradient(circle at 35% 30%, rgba(255,255,255,.14), rgba(255,255,255,.02) 58%)" }}>
+          <img
+            src={sidebarLogo}
+            alt="Expo City Dubai logo"
+            onError={(e) => { e.currentTarget.onerror = null; e.currentTarget.src = "/company-logo.png"; }}
+            style={{ width:logoSize,height:logoSize,objectFit:"contain",filter:"none" }}
+          />
         </div>
         {open&&<>
           <div style={{ flex:1,minWidth:0 }}>
-            <div style={{ fontSize:16,fontWeight:900,color:TH.text,letterSpacing:"-.1px" }}>Expo City Dubai</div>
+            <div style={{ fontSize:18,fontWeight:900,color:TH.text,letterSpacing:"-.1px",lineHeight:1.2 }}>Expo City Dubai</div>
           </div>
-          <button onClick={onToggle} style={{ background:TH.hover,border:`1px solid ${TH.blue}45`,color:TH.muted,cursor:"pointer",fontSize:13,padding:"4px 7px",borderRadius:7,flexShrink:0 }}>‹</button>
+          <button onClick={onToggle} style={{ background:TH.hover,border:`1px solid ${TH.blue}45`,color:TH.muted,cursor:"pointer",fontSize:15,padding:"5px 8px",borderRadius:7,flexShrink:0 }}>‹</button>
         </>}
         {!open&&<button onClick={onToggle} style={{ position:"absolute",inset:0,background:"none",border:"none",cursor:"pointer" }}/>}
       </div>
 
       {/* Nav items */}
-      <nav style={{ flex:"0 0 auto",minHeight:0,overflow:"visible",padding:"5px 0 7px" }}>
+      <nav style={{ flex:1,minHeight:0,overflowY:"auto",overflowX:"hidden",padding:"6px 0 8px" }}>
         {NAV.map((item,i)=>{
           if (item.s) return open
-            ? <div key={i} style={{ padding:"8px 12px 4px",fontSize:9.5,fontWeight:800,color:"#9fb6d4",textTransform:"uppercase",letterSpacing:".8px" }}>{item.s}</div>
+            ? <div key={i} style={{ padding:"9px 14px 5px",fontSize:11,fontWeight:800,color:"#c5d7ee",textTransform:"uppercase",letterSpacing:".75px" }}>{item.s}</div>
             : <div key={i} style={{ height:2 }}/>;
 
           if (!can(role, item.id) && !isSuperadmin) return null;
@@ -1752,17 +2059,17 @@ function Sidebar({ page, onNav, user, open, onToggle, alertCount=0 }) {
           return (
             <button key={item.id} onClick={()=>onNav(item.id)} title={!open?item.label:undefined}
               className={isAiItem ? "ai-nav-glow" : undefined}
-              style={{ width:"100%",display:"flex",alignItems:"center",gap:8,padding:open?"7px 12px":"7px 0",justifyContent:open?"flex-start":"center",background:on?"linear-gradient(90deg, rgba(77,138,240,.24), rgba(77,138,240,.06))":"transparent",borderLeft:`3px solid ${on?TH.blue:"transparent"}`,border:"none",cursor:"pointer",textAlign:"left",transition:"all .12s",color:on?TH.blue:TH.muted,position:"relative" }}
+              style={{ width:"100%",display:"flex",alignItems:"center",gap:10,padding:open?"9px 14px":"8px 0",justifyContent:open?"flex-start":"center",background:on?"linear-gradient(90deg, rgba(77,138,240,.24), rgba(77,138,240,.06))":"transparent",borderLeft:`3px solid ${on?TH.blue:"transparent"}`,border:"none",cursor:"pointer",textAlign:"left",transition:"all .12s",color:on?TH.blue:TH.muted,position:"relative" }}
               onMouseEnter={e=>{ if(!on){e.currentTarget.style.background="linear-gradient(90deg, rgba(77,138,240,.12), transparent)";} }}
               onMouseLeave={e=>{ if(!on)e.currentTarget.style.background="transparent"; }}>
-              <span className={isAiItem ? "ai-nav-icon" : undefined} style={{ fontSize:14,width:20,height:20,textAlign:"center",flexShrink:0,color:on?TH.blue:TH.muted,display:"inline-flex",alignItems:"center",justifyContent:"center",borderRadius:6,background:on?"rgba(77,138,240,.15)":"transparent",position:"relative",zIndex:1 }}>{item.icon}</span>
+              <span className={`${isAiItem ? "ai-nav-icon " : ""}icon-chip`} style={{ fontSize:14,textAlign:"center",flexShrink:0,color:on?"#d7e9ff":TH.muted,position:"relative",zIndex:1,background:on?"linear-gradient(180deg, rgba(77,138,240,.34), rgba(77,138,240,.16))":"linear-gradient(180deg, rgba(160,198,245,.16), rgba(160,198,245,.04))",border:on?`1px solid ${TH.blue}88`:"1px solid rgba(145,174,214,.22)",boxShadow:on?`inset 0 1px 0 rgba(255,255,255,.2), 0 0 14px ${TH.blueGlow}`:"inset 0 1px 0 rgba(255,255,255,.12), 0 4px 10px rgba(2,8,20,.25)" }}>{item.icon}</span>
               {open&&<>
                 <div style={{ flex:1,minWidth:0,position:"relative",zIndex:1 }}>
-                  <div style={{ fontSize:12.5,fontWeight:800,color:on?"#9fcbff":TH.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",lineHeight:1.15 }}>{item.label}</div>
-                  {!compactHeight&&<div style={{ fontSize:9.5,color:"#8ca4c3",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",lineHeight:1.1,marginTop:1 }}>{item.desc}</div>}
+                  <div style={{ fontSize:14.5,fontWeight:800,color:on?"#9fcbff":TH.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",lineHeight:1.2 }}>{item.label}</div>
+                  {!compactHeight&&<div style={{ fontSize:12,color:"#b7cae0",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",lineHeight:1.2,marginTop:2 }}>{item.desc}</div>}
                 </div>
-                {badgeNum!=null&&<span style={{ fontSize:10,padding:"1px 7px",borderRadius:10,background:TH.redDim,color:TH.red,fontWeight:700,flexShrink:0 }}>{badgeNum}</span>}
-                {!badgeNum&&item.badge&&<span style={{ fontSize:9,padding:"1px 6px",borderRadius:10,background:`${bc}20`,color:bc,fontWeight:700,flexShrink:0 }}>{item.badge}</span>}
+                {badgeNum!=null&&<span style={{ fontSize:11,padding:"2px 8px",borderRadius:10,background:TH.redDim,color:TH.red,fontWeight:700,flexShrink:0 }}>{badgeNum}</span>}
+                {!badgeNum&&item.badge&&<span style={{ fontSize:10,padding:"2px 7px",borderRadius:10,background:`${bc}20`,color:bc,fontWeight:700,flexShrink:0 }}>{item.badge}</span>}
               </>}
             </button>
           );
@@ -1770,17 +2077,21 @@ function Sidebar({ page, onNav, user, open, onToggle, alertCount=0 }) {
       </nav>
 
       {/* Expand toggle when closed */}
-      {!open&&<div style={{ padding:"6px 0",borderTop:`1px solid ${TH.border}`,display:"flex",justifyContent:"center" }}>
-        <button onClick={onToggle} style={{ background:"none",border:"none",color:TH.muted,cursor:"pointer",fontSize:16,padding:4 }}>›</button>
+      {!open&&<div style={{ padding:"6px 0",borderTop:`1px solid ${TH.border}`,display:"flex",justifyContent:"center",flexShrink:0 }}>
+        <button onClick={onToggle} style={{ background:"none",border:"none",color:TH.muted,cursor:"pointer",fontSize:18,padding:4 }}>›</button>
       </div>}
 
-      {/* User */}
-      {open&&user&&<div style={{ padding:"7px 12px",borderTop:`1px solid ${TH.border}`,display:"flex",gap:8,alignItems:"center",flexShrink:0 }}>
-        <Avatar name={user.name||user.username} size={26} color={TH.blue}/>
-        <div style={{ flex:1,minWidth:0 }}>
-          <div style={{ fontSize:12,fontWeight:600,color:TH.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap" }}>{user.name||user.username}</div>
-          <div style={{ fontSize:10,color:TH.blue,fontWeight:500,textTransform:"capitalize" }}>{user.role}</div>
-        </div>
+      {/* User (always visible, including superadmin in collapsed mode) */}
+      {user&&<div
+        title={`${user.name||user.username} (${user.role||"user"})`}
+        style={{ padding:open?"9px 14px":"8px 0",borderTop:`1px solid ${TH.border}`,display:"flex",gap:open?10:0,alignItems:"center",justifyContent:open?"flex-start":"center",flexShrink:0,background:"linear-gradient(180deg, rgba(21,36,60,.92), rgba(18,31,52,.94))" }}>
+        <Avatar name={user.name||user.username} size={open?30:28} color={TH.blue}/>
+        {open
+          ? <div style={{ flex:1,minWidth:0 }}>
+              <div style={{ fontSize:14,fontWeight:700,color:TH.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",lineHeight:1.25 }}>{user.name||user.username}</div>
+              <div style={{ fontSize:12,color:TH.blue,fontWeight:700,textTransform:"capitalize",lineHeight:1.2 }}>{user.role}</div>
+            </div>
+          : <span style={{ position:"absolute",bottom:5,right:8,fontSize:11,color:TH.amber,fontWeight:800 }}>👑</span>}
       </div>}
     </aside>
   );
@@ -1789,17 +2100,42 @@ function Sidebar({ page, onNav, user, open, onToggle, alertCount=0 }) {
 /* ═══════════════════════════════════════════════════════════════════════
    TOPBAR
 ═══════════════════════════════════════════════════════════════════════ */
-function TopBar({ page, user, onLogout, online, onNav }) {
+function TopBar({ page, user, onLogout, online, onNav, onBack, canGoBack }) {
   const { show } = useToast();
   const [now, setNow] = useState(new Date());
-  const { data:health } = useFetch(()=>api.health(),[], null);
+  const { data:health, reload:reloadHealth } = useFetch(()=>api.health(),[], null);
 
   useEffect(()=>{ const iv=setInterval(()=>setNow(new Date()),1000); return()=>clearInterval(iv); },[]);
+  useEffect(() => {
+    const iv = setInterval(() => { reloadHealth(); }, 10000);
+    return () => clearInterval(iv);
+  }, [reloadHealth]);
 
   const label  = NAV.find(n=>n.id===page)?.label||"Dashboard";
   const devOn  = health?.devices?.online;
   const devTot = health?.devices?.total;
   const onSite = health?.onPremise;
+  const sh = health?.selfHealing?.state || {};
+  const wd = health?.watchdog?.state || {};
+  const fa = health?.faceAutoRefreshQueue || {};
+  const selfHealLevel = (() => {
+    const sidecarFails = Number(sh?.sidecarConsecutiveFails || 0);
+    const wdActions = Array.isArray(wd?.lastActions) ? wd.lastActions : [];
+    const wdFailed = wdActions.some((a) => a?.ok === false);
+    const qErr = String(fa?.lastError || "").trim();
+    if (sidecarFails >= 2 || wdFailed) return "red";
+    if (qErr || Number(fa?.failed || 0) > 0) return "yellow";
+    return "green";
+  })();
+  const selfHealMeta = {
+    green: { label: "Self-healing OK", color: TH.green, bg: TH.greenDim },
+    yellow: { label: "Self-healing warning", color: TH.amber, bg: TH.amberDim },
+    red: { label: "Self-healing critical", color: TH.red, bg: TH.redDim }
+  }[selfHealLevel];
+  const selfHealTitle =
+    `Self-healing: ${selfHealMeta.label}. ` +
+    `Queue ${Number(fa?.queued || 0)} queued, ${Number(fa?.processed || 0)} processed, ${Number(fa?.failed || 0)} failed. ` +
+    `Watchdog triggers: ${Number(wd?.triggers || 0)}.`;
 
   const doLogout = async () => {
     try { await api.logout(); } catch {}
@@ -1808,14 +2144,17 @@ function TopBar({ page, user, onLogout, online, onNav }) {
 
   return (
     <header style={{ height:56,background:TH.navBg,borderBottom:`1px solid ${TH.border}`,display:"flex",alignItems:"center",padding:"0 22px",gap:16,flexShrink:0 }}>
-      <h2 style={{ fontSize:16,fontWeight:700,color:TH.text,flex:1,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",letterSpacing:"-.2px" }}>{label}</h2>
+      <div style={{ display:"flex",alignItems:"center",gap:10,flex:1,minWidth:0 }}>
+        <Btn v="ghost" sz="sm" onClick={onBack} disabled={!canGoBack}>← Back</Btn>
+        <h2 style={{ fontSize:16,fontWeight:700,color:TH.text,flex:1,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",letterSpacing:"-.2px" }}>{label}</h2>
+      </div>
 
       <div style={{ display:"flex",gap:14,alignItems:"center" }}>
         {/* Live stats */}
         {[{l:"Devices",v:devOn!=null?`${devOn}/${devTot}`:"—",c:TH.green},{l:"On-Site",v:onSite??<span style={{ opacity:.4 }}>—</span>,c:TH.blue}].map(s=>(
           <div key={s.l} style={{ textAlign:"center" }}>
             <div style={{ fontSize:14,fontWeight:800,color:s.c,fontFamily:TH.mono,lineHeight:1.2 }}>{s.v}</div>
-            <div style={{ fontSize:11,color:TH.muted,fontWeight:600 }}>{s.l}</div>
+            <div style={{ fontSize:12,color:TH.muted,fontWeight:700 }}>{s.l}</div>
           </div>
         ))}
 
@@ -1825,12 +2164,20 @@ function TopBar({ page, user, onLogout, online, onNav }) {
           <span style={{ fontSize:12,fontWeight:700,color:online?TH.green:TH.red }}>{online?"Online":"Offline"}</span>
         </div>
 
+        {/* Self-healing status chip */}
+        <button title={`${selfHealTitle} Click to open Settings → System Health.`}
+          onClick={()=>onNav?.("settings")}
+          style={{ display:"flex",gap:6,alignItems:"center",padding:"5px 10px",borderRadius:20,background:selfHealMeta.bg,border:`1px solid ${selfHealMeta.color}30`,cursor:"pointer" }}>
+          <div style={{ width:6,height:6,borderRadius:"50%",background:selfHealMeta.color }} className="pulse-dot"/>
+          <span style={{ fontSize:12,fontWeight:700,color:selfHealMeta.color }}>{selfHealMeta.label}</span>
+        </button>
+
         {/* Clock */}
         <div style={{ display:"flex",alignItems:"center",gap:8,padding:"5px 10px",borderRadius:12,background:"linear-gradient(135deg, rgba(77,138,240,.18), rgba(32,214,138,.12))",border:`1px solid ${TH.blue}40` }}>
           <span style={{ fontSize:13 }}>🕒</span>
           <div style={{ display:"flex",flexDirection:"column",lineHeight:1.1 }}>
             <span style={{ fontSize:13,fontWeight:800,color:TH.text,fontFamily:TH.mono,letterSpacing:".6px" }}>{now.toLocaleTimeString("en-US",{hour12:false})}</span>
-            <span style={{ fontSize:10,color:TH.muted }}>{now.toLocaleDateString("en-GB",{ day:"2-digit", month:"short", year:"numeric" })}</span>
+            <span style={{ fontSize:11,color:TH.muted }}>{now.toLocaleDateString("en-GB",{ day:"2-digit", month:"short", year:"numeric" })}</span>
           </div>
         </div>
 
@@ -1901,6 +2248,8 @@ function DashboardPage({ onNav }) {
   const { data:devRaw }                = useFetch(()=>api.devices(), [], []);
   const { data:riskData }              = useFetch(()=>api.aiRiskScore(), [], null);
   const [feed, setFeed] = useState([]);
+  const [activeAuthIdx, setActiveAuthIdx] = useState(-1);
+  const [activeWeekDay, setActiveWeekDay] = useState("");
 
   const insights = Array.isArray(insightsRaw)
     ? { items: insightsRaw, alerts: [], riskScore: null }
@@ -1912,13 +2261,30 @@ function DashboardPage({ onNav }) {
   const empTotal = Number(empMeta?.total ?? 0);
   const visTotal = Number(visMeta?.total ?? 0);
   const grantedN = Number(stats?.grantedToday ?? stats?.granted ?? 0);
+  const grantedUniqueEmployeesN = Number(stats?.grantedTodayUniqueEmployees ?? 0);
   const deniedN  = Number(stats?.deniedToday ?? stats?.denied ?? 0);
   const unknownDeniedN = Number(stats?.unknownDenied ?? 0);
   const onPremN  = Number(health?.onPremise ?? stats?.onPremise ?? 0);
   const riskN    = riskData?.score != null ? Number(riskData.score) : (insights?.riskScore != null ? Number(insights.riskScore) : 0);
 
-  // initial logs + WS
+  // initial logs + WS (JWT on /ws) + polling fallback when WS unavailable
   useEffect(()=>{ api.logs({ limit:10, sort:"desc" }).then(r=>setFeed(r?.logs||[])).catch(()=>{}); },[]);
+  useEffect(() => {
+    const id = setInterval(() => {
+      api.logs({ limit:10, sort:"desc" }).then((r) => {
+        const rows = r?.logs || [];
+        if (!rows.length) return;
+        setFeed((prev) => {
+          const keyOf = (x) => String(x?._id || `${x?.employeeId}|${x?.timestamp}|${x?.createdAt}`);
+          const known = new Set(prev.map(keyOf));
+          const incoming = rows.filter((x) => !known.has(keyOf(x)));
+          if (!incoming.length) return prev;
+          return [...incoming, ...prev].slice(0, 50);
+        });
+      }).catch(()=>{});
+    }, 7000);
+    return () => clearInterval(id);
+  }, []);
   useEffect(() => {
     const onSynced = () => {
       reloadStats();
@@ -1934,6 +2300,9 @@ function DashboardPage({ onNav }) {
   const hourly  = stats?.hourly  || [];
   const authPie = stats?.authModes || [];
   const weekly  = stats?.weekly  || [];
+  const authTotal = authPie.reduce((s, x) => s + Number(x?.value || 0), 0);
+  const weeklyPeak = Math.max(1, ...weekly.map((w) => Number(w?.count || 0)));
+  const weeklyTotal = weekly.reduce((s, w) => s + Number(w?.count || 0), 0);
   const openLogsFromCard = (kind) => {
     try {
       sessionStorage.setItem("acs_logs_filter", kind);
@@ -1949,7 +2318,7 @@ function DashboardPage({ onNav }) {
   const titleRow = (icon, title, right) => (
     <div style={{ display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14 }}>
       <div style={{ display:"flex",alignItems:"center",gap:9 }}>
-        <span style={{ fontSize:15 }}>{icon}</span>
+        <span className="icon-chip" style={{ fontSize:13,color:TH.text }}>{icon}</span>
         <span style={{ fontSize:14,fontWeight:700,color:TH.text }}>{title}</span>
       </div>
       {right || null}
@@ -1962,9 +2331,27 @@ function DashboardPage({ onNav }) {
       <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(160px,1fr))",gap:14 }}>
         <StatCard icon="👥"  label="Employees"       value={fNum(empTotal)}              color={TH.blue}   sub="Registered"     trend={null} onClick={()=>onNav("employees")}/>
         <StatCard icon="🪪"  label="Visitors"        value={fNum(visTotal)}              color={TH.violet} sub="Registered"     trend={null} onClick={()=>onNav("visitors")}/>
-        <StatCard icon="✅"  label="Granted Today"   value={fNum(grantedN)}              color={TH.green}  sub="Access events"  trend={stats?.grantedTrend} onClick={()=>openLogsFromCard("granted")}/>
+        <Card pad={18} onClick={()=>openLogsFromCard("granted")} style={{ cursor:"pointer" }}>
+          <div style={{ display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:12 }}>
+            <div style={{ width:42,height:42,borderRadius:11,background:`linear-gradient(180deg, ${TH.green}24, ${TH.green}12)`,border:`1px solid ${TH.green}38`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:20,boxShadow:`inset 0 1px 0 rgba(255,255,255,.14), 0 8px 16px ${TH.green}26` }}>✅</div>
+            {stats?.grantedTrend!=null&&<div style={{ display:"flex",alignItems:"center",gap:3,padding:"3px 8px",borderRadius:20,background:stats.grantedTrend>=0?TH.greenDim:TH.redDim }}>
+              <span style={{ fontSize:11,fontWeight:700,color:stats.grantedTrend>=0?TH.green:TH.red }}>{stats.grantedTrend>=0?"↑":"↓"}{Math.abs(stats.grantedTrend)}%</span>
+            </div>}
+          </div>
+          <div style={{ fontSize:13,fontWeight:600,color:TH.text,marginBottom:8 }}>Granted Today</div>
+          <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:8 }}>
+            <div style={{ border:`1px solid ${TH.border}`,borderRadius:10,padding:"8px 9px",background:TH.surface }}>
+              <div style={{ fontSize:18,fontWeight:800,color:TH.green,fontFamily:TH.mono,lineHeight:1 }}>{fNum(grantedUniqueEmployeesN)}</div>
+              <div style={{ fontSize:10,color:TH.muted }}>Employees</div>
+            </div>
+            <div style={{ border:`1px solid ${TH.border}`,borderRadius:10,padding:"8px 9px",background:TH.surface }}>
+              <div style={{ fontSize:18,fontWeight:800,color:TH.green,fontFamily:TH.mono,lineHeight:1 }}>{fNum(grantedN)}</div>
+              <div style={{ fontSize:10,color:TH.muted }}>Total Grants</div>
+            </div>
+          </div>
+        </Card>
         <StatCard icon="🚫"  label="Denied Today"    value={fNum(deniedN)}               color={TH.red}    sub="Blocked"          trend={stats?.deniedTrend} onClick={()=>openLogsFromCard("denied")}/>
-        <StatCard icon="📍"  label="On Premises"     value={fNum(onPremN)}               color={TH.cyan}   sub="Right now"      onClick={()=>onNav("monitor")}/>
+        <StatCard icon="📍"  label="On Premises"     value={fNum(onPremN)}               color={TH.cyan}   sub="Employees inside"      onClick={()=>onNav("monitor")}/>
         <StatCard icon="◫"   label="Devices"         value={`${devOnline}/${devTotal}`} color={TH.green} sub="Online/Total"    onClick={()=>onNav("devices")}/>
         <StatCard icon="🤖"  label="Risk Score"      value={`${riskN}/100`}             color={riskN>=70?TH.red:riskN>=40?TH.amber:TH.green} sub="AI assessment" onClick={()=>onNav("ai_insights")}/>
       </div>
@@ -1992,7 +2379,7 @@ function DashboardPage({ onNav }) {
                   <CartesianGrid strokeDasharray="3 5" stroke={TH.grid}/>
                   <XAxis dataKey="hour" tick={{fill:TH.muted,fontSize:10}} interval={3}/>
                   <YAxis tick={{fill:TH.muted,fontSize:10}}/>
-                  <Tooltip contentStyle={TT_STYLE}/>
+                  <Tooltip contentStyle={TT_STYLE} itemStyle={TT_ITEM_STYLE} labelStyle={TT_LABEL_STYLE}/>
                   <Area type="monotone" dataKey="granted" name="Granted" stroke={TH.green} strokeWidth={2} fill="url(#g1)"/>
                   <Area type="monotone" dataKey="denied"  name="Denied"  stroke={TH.red}   strokeWidth={2} fill="url(#g2)"/>
                 </AreaChart>
@@ -2005,13 +2392,39 @@ function DashboardPage({ onNav }) {
           {titleRow("🔐", "Auth Methods")}
           {authPie.length===0?<Empty icon="🔐" text="No auth data"/>:(
             <>
-              <div style={{ height:145 }}>
+              <div style={{ height:165 }}>
                 <ResponsiveContainer width="100%" height="100%">
                   <PieChart>
-                    <Pie data={authPie} cx="50%" cy="50%" innerRadius={40} outerRadius={65} paddingAngle={2} dataKey="value">
-                      {authPie.map((_,i)=><Cell key={i} fill={CHART_COLORS[i%CHART_COLORS.length]} opacity={.9}/>)}
+                    <Pie
+                      data={authPie}
+                      cx="50%"
+                      cy="50%"
+                      innerRadius={44}
+                      outerRadius={72}
+                      paddingAngle={2}
+                      cornerRadius={6}
+                      dataKey="value"
+                      stroke={TH.card}
+                      strokeWidth={2}
+                      activeIndex={activeAuthIdx >= 0 ? activeAuthIdx : undefined}
+                      onMouseEnter={(_, i) => setActiveAuthIdx(i)}
+                      onMouseLeave={() => setActiveAuthIdx(-1)}
+                    >
+                      {authPie.map((_,i)=>(
+                        <Cell
+                          key={i}
+                          fill={CHART_COLORS[i%CHART_COLORS.length]}
+                          opacity={activeAuthIdx === -1 || activeAuthIdx === i ? .98 : .38}
+                        />
+                      ))}
                     </Pie>
-                    <Tooltip contentStyle={TT_STYLE} formatter={(v,_,p)=>[`${v}%`,p.payload.name]}/>
+                    <text x="50%" y="48%" textAnchor="middle" fill={TH.muted} style={{ fontSize:11,fontWeight:600 }}>TOTAL</text>
+                    <text x="50%" y="58%" textAnchor="middle" fill={TH.text} style={{ fontSize:18,fontWeight:800 }}>{`${authTotal}%`}</text>
+                    <Tooltip
+                      contentStyle={TT_STYLE}
+                      formatter={(v,_,p)=>[`${v}%`,p.payload.name]}
+                      cursor={{ fill:"rgba(255,255,255,.04)" }}
+                    />
                   </PieChart>
                 </ResponsiveContainer>
               </div>
@@ -2020,9 +2433,9 @@ function DashboardPage({ onNav }) {
                   <div key={d.name} style={{ display:"flex",justifyContent:"space-between",alignItems:"center" }}>
                     <div style={{ display:"flex",gap:7,alignItems:"center" }}>
                       <div style={{ width:8,height:8,borderRadius:"50%",background:CHART_COLORS[i%CHART_COLORS.length] }}/>
-                      <span style={{ fontSize:11,color:TH.muted }}>{d.name}</span>
+                      <span style={{ fontSize:11,color:activeAuthIdx===i?TH.text:TH.muted,fontWeight:activeAuthIdx===i?700:500 }}>{d.name}</span>
                     </div>
-                    <span style={{ fontSize:12,fontWeight:700,color:TH.text,fontFamily:TH.mono }}>{d.value}%</span>
+                    <span style={{ fontSize:12,fontWeight:700,color:activeAuthIdx===i?"#fff":TH.text,fontFamily:TH.mono }}>{d.value}%</span>
                   </div>
                 ))}
               </div>
@@ -2034,18 +2447,59 @@ function DashboardPage({ onNav }) {
       <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:16 }}>
         {/* Weekly */}
         <Card style={panelStyle}>
-          {titleRow("📊", "Weekly Volume")}
+          {titleRow("📊", "Weekly Volume", <span style={{ fontSize:11,color:TH.muted,fontFamily:TH.mono }}>{fNum(weeklyTotal)} events</span>)}
           {weekly.length===0?<Empty icon="📈" text="No data"/>:(
             <div style={{ height:175 }}>
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={weekly} margin={{top:4,right:4,left:-20,bottom:0}} barSize={22}>
-                  <CartesianGrid strokeDasharray="3 5" stroke={TH.grid}/>
-                  <XAxis dataKey="day" tick={{fill:TH.muted,fontSize:11}}/>
-                  <YAxis tick={{fill:TH.muted,fontSize:10}}/>
-                  <Tooltip contentStyle={TT_STYLE}/>
-                  <Bar dataKey="count" name="Events" fill={TH.blue} radius={[4,4,0,0]} opacity={.85}/>
+                <BarChart data={weekly} margin={{top:8,right:10,left:-16,bottom:0}} barSize={24} onMouseLeave={()=>setActiveWeekDay("")}>
+                  <defs>
+                    <linearGradient id="weeklyBars" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor={TH.blue} stopOpacity={0.95}/>
+                      <stop offset="100%" stopColor={TH.violet} stopOpacity={0.72}/>
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid strokeDasharray="3 5" stroke={TH.grid} vertical={false}/>
+                  <XAxis dataKey="day" tick={{fill:TH.muted,fontSize:11}} axisLine={false} tickLine={false}/>
+                  <YAxis tick={{fill:TH.muted,fontSize:10}} axisLine={false} tickLine={false} domain={[0, Math.ceil(weeklyPeak * 1.15)]}/>
+                  <Tooltip
+                    contentStyle={TT_STYLE}
+                    formatter={(v)=>[`${fNum(v)} events`,"Volume"]}
+                    labelFormatter={(l)=>`Day: ${l}`}
+                    cursor={{ fill:"rgba(255,255,255,.04)" }}
+                  />
+                  <Bar dataKey="count" name="Events" fill="url(#weeklyBars)" radius={[6,6,0,0]}>
+                    {weekly.map((w, i) => (
+                      <Cell
+                        key={`wk-${w.day}-${i}`}
+                        fill="url(#weeklyBars)"
+                        opacity={!activeWeekDay || activeWeekDay === w.day ? 1 : 0.38}
+                        onMouseEnter={() => setActiveWeekDay(w.day)}
+                      />
+                    ))}
+                  </Bar>
                 </BarChart>
               </ResponsiveContainer>
+            </div>
+          )}
+          {weekly.length>0&&(
+            <div style={{ display:"flex",gap:8,flexWrap:"wrap",marginTop:8 }}>
+              {weekly.map((w) => (
+                <span
+                  key={w.day}
+                  style={{
+                    fontSize:11,
+                    fontFamily:TH.mono,
+                    color:activeWeekDay===w.day?"#fff":TH.muted,
+                    fontWeight:activeWeekDay===w.day?700:500,
+                    padding:"2px 6px",
+                    borderRadius:999,
+                    border:`1px solid ${activeWeekDay===w.day?TH.blue:TH.border}`,
+                    background:activeWeekDay===w.day?TH.blueDim:"transparent"
+                  }}
+                >
+                  {w.day}: {fNum(w.count||0)}
+                </span>
+              ))}
             </div>
           )}
         </Card>
@@ -2058,15 +2512,16 @@ function DashboardPage({ onNav }) {
               {feed.map((log,i)=>{
                 const ok=log.accessGranted??log.granted;
                 const name=log.employeeName||log.name||"Unknown";
+                const photo = log?.photo || log?.photoUrl || log?.image || log?.imageUrl || log?.facePhoto || log?.faceImage || log?.snapshot || log?.snapshotUrl || log?.capture || log?.captureUrl || null;
                 return (
                   <div key={(log._id||log.id||i)+i} style={{ display:"flex",alignItems:"center",gap:10,padding:"7px 10px",background:TH.surface,borderRadius:8,border:`1px solid ${TH.border}` }}>
-                    <Avatar name={name} size={28} color={ok?TH.green:TH.red}/>
+                    <Avatar name={name} size={28} color={ok?TH.green:TH.red} img={photo}/>
                     <div style={{ flex:1,minWidth:0 }}>
                       <div style={{ fontSize:12,fontWeight:600,color:TH.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap" }}>{name}</div>
                       <div style={{ fontSize:10,color:TH.muted }}>📍 {log.zone||"—"}</div>
                     </div>
                     {ok?<Badge color="green" sm>✓</Badge>:<Badge color="red" sm>✗</Badge>}
-                    <span style={{ fontSize:10,color:TH.muted,fontFamily:TH.mono }}>{fT(log.timestamp||log.ts)}</span>
+                    <span style={{ fontSize:10,color:TH.muted,fontFamily:TH.mono }}>{fT(logEventTime(log))}</span>
                   </div>
                 );
               })}
@@ -2084,10 +2539,9 @@ function DashboardPage({ onNav }) {
           {icon:"⚙",  label:"Configure Device", desc:"Add Suprema terminal",  page:"setup",      c:TH.blue  },
           {icon:"📷", label:"Enroll Employee",   desc:"AI face enrollment",    page:"enrollment", c:TH.green },
           {icon:"🔔", label:"Open Alerts",        desc:"Review security alerts",page:"alerts",     c:TH.red   },
-          {icon:"◈",  label:"Ask ARIA AI",        desc:"Ollama AI assistant",   page:"ai",         c:TH.violet},
         ].map(q=>(
           <GlassCard key={q.page} color={q.c} style={{ cursor:"pointer",padding:16 }} onClick={()=>onNav(q.page)}>
-            <div style={{ fontSize:22,marginBottom:10 }}>{q.icon}</div>
+            <div className="icon-chip-lg" style={{ marginBottom:10,color:TH.text }}>{q.icon}</div>
             <div style={{ fontSize:13,fontWeight:700,color:TH.text,marginBottom:3 }}>{q.label}</div>
             <div style={{ fontSize:11,color:TH.muted }}>{q.desc}</div>
           </GlassCard>
@@ -2100,31 +2554,126 @@ function DashboardPage({ onNav }) {
 /* ═══════════════════════════════════════════════════════════════════════
    FR LIVE MONITOR
 ═══════════════════════════════════════════════════════════════════════ */
+
+/** Avoid Number(null)===0 so Mongo nulls don't render as fake 0% / 0°C / 0ms. */
+function accessLogNumericMetric(v) {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * One FR Monitor tile per logical row: prefer Mongo id, else Suprema log id, else collapse bursts
+ * (same person + reader + clock second) so VERIFY + IDENTIFY + WS double-deliver show as one card.
+ */
+function frMonitorDedupeKey(ev) {
+  if (!ev || typeof ev !== "object") return `nil:${Math.random()}`;
+  const mid = ev._id != null && String(ev._id).trim() !== "" ? String(ev._id) : "";
+  if (mid && mid !== "undefined") return `id:${mid}`;
+  const lid = Number(ev.supremaLogId ?? ev.suprema_log_id ?? 0);
+  const dev = String(ev.deviceId ?? ev.deviceid ?? ev.device ?? ev.deviceName ?? "").trim();
+  if (Number.isFinite(lid) && lid > 0 && dev) return `lid:${dev}:${lid}`;
+  const uid =
+    String(ev.employeeId ?? ev.userId ?? ev.userID ?? ev.userid ?? "").trim() ||
+    String(ev.employeeName ?? ev.name ?? "").trim();
+  const t = logEventTime(ev);
+  let sec = 0;
+  if (t) {
+    const ms = new Date(t).getTime();
+    if (!Number.isNaN(ms)) sec = Math.floor(ms / 1000);
+  }
+  const granted = ev.accessGranted ?? ev.granted ? "g" : "d";
+  return `burst:${uid}:${dev}:${sec}:${granted}`;
+}
+
+function dedupeFrMonitorEvents(rows) {
+  const arr = Array.isArray(rows) ? [...rows] : [];
+  arr.sort((a, b) => {
+    const ta = new Date(logEventTime(a) || 0).getTime();
+    const tb = new Date(logEventTime(b) || 0).getTime();
+    return (Number.isNaN(tb) ? 0 : tb) - (Number.isNaN(ta) ? 0 : ta);
+  });
+  const seen = new Set();
+  const out = [];
+  for (const e of arr) {
+    const k = frMonitorDedupeKey(e);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(e);
+  }
+  return out;
+}
+
 function FRMonitorPage() {
   const [events, setEvents] = useState([]);
   const [paused, setPaused] = useState(false);
   const [filter, setFilter] = useState("all");
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
   const [sel,    setSel]    = useState(null);
   const { data:empMeta } = useFetch(()=>api.employees({ limit:500 }), [], { employees:[] });
   const { data:visMeta } = useFetch(()=>api.visitors({ limit:500 }), [], { visitors:[] });
   const pausedRef = useRef(false);
   useEffect(()=>{ pausedRef.current=paused; },[paused]);
+  const formatDateDMY = (value = "") => {
+    const digits = String(value || "").replace(/\D/g, "").slice(0, 8);
+    if (!digits) return "";
+    if (digits.length <= 2) return digits;
+    if (digits.length <= 4) return `${digits.slice(0, 2)}/${digits.slice(2)}`;
+    return `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(-2)}`;
+  };
+  const isoToDMY = (iso = "") => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ""));
+    if (!m) return "";
+    return `${m[3]}/${m[2]}/${m[1].slice(-2)}`;
+  };
+  const dmyToISO = (dmy = "") => {
+    const m = /^(\d{2})\/(\d{2})\/(\d{2}|\d{4})$/.exec(String(dmy || "").trim());
+    if (!m) return "";
+    const dd = Number(m[1]);
+    const mm = Number(m[2]);
+    const yyyy = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
+    if (!Number.isFinite(dd) || !Number.isFinite(mm) || !Number.isFinite(yyyy)) return "";
+    if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return "";
+    return `${String(yyyy).padStart(4, "0")}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+  };
+  const fromDateIso = dmyToISO(fromDate);
+  const toDateIso = dmyToISO(toDate);
 
   const loadRecent = useCallback(() => {
-    api.logs({limit:30,sort:"desc"}).then(r=>setEvents(r?.logs||[])).catch(()=>{});
-  }, []);
+    api.logs({
+      limit: 72,
+      sort: "desc",
+      ...(filter !== "all" && { granted: filter === "granted" }),
+      ...(fromDateIso && { fromDate: fromDateIso }),
+      ...(toDateIso && { toDate: toDateIso })
+    })
+      .then((r) => setEvents(dedupeFrMonitorEvents(r?.logs || [])))
+      .catch(() => {});
+  }, [filter, fromDateIso, toDateIso]);
   useEffect(()=>{ loadRecent(); }, [loadRecent]);
   useEffect(() => {
     const onSynced = () => loadRecent();
     window.addEventListener("acs:sync-complete", onSynced);
     return () => window.removeEventListener("acs:sync-complete", onSynced);
   }, [loadRecent]);
-  useWS(useCallback(msg=>{
-    if(msg.type==="ACCESS_EVENT"&&!pausedRef.current)
-      setEvents(p=>[msg.data,...p.slice(0,71)]);
-  },[]));
+  useWS(
+    useCallback((msg) => {
+      if (msg.type !== "ACCESS_EVENT" || pausedRef.current) return;
+      const row = msg.data;
+      if (!row || typeof row !== "object") return;
+      setEvents((p) => {
+        const k = frMonitorDedupeKey(row);
+        const rest = p.filter((e) => frMonitorDedupeKey(e) !== k);
+        return dedupeFrMonitorEvents([row, ...rest]).slice(0, 72);
+      });
+    }, [])
+  );
 
-  const shown = events.filter(e=>filter==="all"?true:filter==="granted"?(e.accessGranted??e.granted):!(e.accessGranted??e.granted));
+  const shown = dedupeFrMonitorEvents(events).filter((e) =>
+    filter === "all" ? true : filter === "granted" ? e.accessGranted ?? e.granted : !(e.accessGranted ?? e.granted)
+  );
+  const ai = useMemo(() => accessLogAiInsights(shown), [shown]);
   const granted = e => e.accessGranted??e.granted;
   const name    = e => e.employeeName||e.name||e.employeeId||"Unknown";
   const rawPhoto = e => e?.photo || e?.photoUrl || e?.image || e?.imageUrl || e?.facePhoto || e?.faceImage || e?.snapshot || e?.snapshotUrl || e?.capture || e?.captureUrl || null;
@@ -2141,7 +2690,7 @@ function FRMonitorPage() {
   }, [employees, visitors]);
   const catalogPhoto = useCallback((e) => {
     const src = personMetaOf(e);
-    return src?.photo || src?.photoUrl || src?.image || src?.imageUrl || src?.facePhoto || src?.faceImage || src?.snapshot || src?.snapshotUrl || null;
+    return e?.enrollmentPhoto || src?.photo || src?.photoUrl || src?.image || src?.imageUrl || src?.facePhoto || src?.faceImage || src?.snapshot || src?.snapshotUrl || null;
   }, [personMetaOf]);
   const generatedPhoto = useCallback((e) => {
     const ok = granted(e);
@@ -2176,6 +2725,42 @@ function FRMonitorPage() {
             <button key={v} onClick={()=>setFilter(v)} style={{ padding:"7px 14px",fontSize:12,fontWeight:600,background:filter===v?TH.blue:"transparent",color:filter===v?"#fff":TH.muted,border:"none",cursor:"pointer",transition:"all .12s" }}>{l}</button>
           ))}
         </div>
+        <div style={{ display:"grid",gridTemplateColumns:"1fr 46px",gap:8 }}>
+          <Input
+            value={fromDate}
+            onChange={e=>setFromDate(formatDateDMY(e.target.value))}
+            placeholder="dd/mm/yy"
+            pattern="\d{2}/\d{2}/\d{2}"
+            style={{ width:130 }}
+            title="From date (dd/mm/yy)"
+          />
+          <input
+            type="date"
+            value={fromDateIso}
+            onChange={e=>setFromDate(isoToDMY(e.target.value))}
+            title="From calendar"
+            style={{ width:46,padding:"9px 8px",borderRadius:8,fontSize:13,background:TH.card,border:`1px solid ${TH.border}`,color:TH.text,outline:"none",cursor:"pointer" }}
+          />
+        </div>
+        <div style={{ display:"grid",gridTemplateColumns:"1fr 46px",gap:8 }}>
+          <Input
+            value={toDate}
+            onChange={e=>setToDate(formatDateDMY(e.target.value))}
+            placeholder="dd/mm/yy"
+            pattern="\d{2}/\d{2}/\d{2}"
+            style={{ width:130 }}
+            title="To date (dd/mm/yy)"
+          />
+          <input
+            type="date"
+            value={toDateIso}
+            min={fromDateIso||undefined}
+            onChange={e=>setToDate(isoToDMY(e.target.value))}
+            title="To calendar"
+            style={{ width:46,padding:"9px 8px",borderRadius:8,fontSize:13,background:TH.card,border:`1px solid ${TH.border}`,color:TH.text,outline:"none",cursor:"pointer" }}
+          />
+        </div>
+        {(fromDate || toDate) && <Btn v="ghost" sz="sm" onClick={()=>{ setFromDate(""); setToDate(""); }}>Clear Dates</Btn>}
         <Btn v={paused?"success":"ghost"} sz="sm" onClick={()=>setPaused(p=>!p)}>{paused?"▶ Resume":"⏸ Pause"}</Btn>
         <div style={{ marginLeft:"auto",display:"flex",gap:8,alignItems:"center" }}>
           {!paused&&<><div style={{ width:8,height:8,borderRadius:"50%",background:TH.green }} className="pulse-dot"/><span style={{ fontSize:12,color:TH.green,fontWeight:700 }}>LIVE</span></>}
@@ -2183,6 +2768,51 @@ function FRMonitorPage() {
           <span style={{ fontSize:12,color:TH.muted }}>{shown.length} events</span>
         </div>
       </div>
+
+      <Card style={{ marginBottom:12 }}>
+        <div style={{ display:"flex",justifyContent:"space-between",gap:10,flexWrap:"wrap",alignItems:"center",marginBottom:9 }}>
+          <div>
+            <div style={{ fontSize:13,fontWeight:800,color:TH.text }}>AI Live Insights</div>
+            <div style={{ fontSize:12,color:TH.muted }}>{ai.summary}</div>
+          </div>
+          <Badge color={ai.riskLevel==="high"?"red":ai.riskLevel==="medium"?"amber":"green"} sm>
+            {ai.riskLevel === "high" ? "Risk: High" : ai.riskLevel === "medium" ? "Risk: Medium" : "Risk: Low"}
+          </Badge>
+        </div>
+        <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))",gap:8,marginBottom:9 }}>
+          <div style={{ border:`1px solid ${TH.border}`,borderRadius:10,padding:"10px 11px",background:TH.surface }}>
+            <div style={{ fontSize:11,color:TH.muted }}>Denied Rate</div>
+            <div style={{ fontSize:18,fontWeight:800,color:ai.deniedRate>=35?TH.red:ai.deniedRate>=20?TH.amber:TH.green }}>{ai.deniedRate.toFixed(1)}%</div>
+          </div>
+          <div style={{ border:`1px solid ${TH.border}`,borderRadius:10,padding:"10px 11px",background:TH.surface }}>
+            <div style={{ fontSize:11,color:TH.muted }}>Unknown Denied</div>
+            <div style={{ fontSize:18,fontWeight:800,color:ai.unknownDenied>0?TH.red:TH.green }}>{fNum(ai.unknownDenied)}</div>
+          </div>
+          <div style={{ border:`1px solid ${TH.border}`,borderRadius:10,padding:"10px 11px",background:TH.surface }}>
+            <div style={{ fontSize:11,color:TH.muted }}>Hot Zone</div>
+            <div style={{ fontSize:14,fontWeight:800,color:TH.text }}>{ai.topDeniedZone?.[0] || "—"}</div>
+          </div>
+          <div style={{ border:`1px solid ${TH.border}`,borderRadius:10,padding:"10px 11px",background:TH.surface }}>
+            <div style={{ fontSize:11,color:TH.muted }}>Repeated Identity</div>
+            <div style={{ fontSize:14,fontWeight:800,color:TH.text }}>{ai.topDeniedIdentity?.[0] || "—"}</div>
+          </div>
+        </div>
+        <div style={{ display:"flex",gap:8,flexWrap:"wrap" }}>
+          <Btn v="ghost" sz="xs" onClick={()=>setFilter("denied")}>⚡ Focus Denied</Btn>
+          <Btn
+            v="ghost"
+            sz="xs"
+            onClick={()=>{
+              const latestUnknownDenied = shown.find((e) => logRowMatchesUnknownDeniedPattern(e));
+              if (latestUnknownDenied) setSel(latestUnknownDenied);
+            }}
+            disabled={!shown.some((e) => logRowMatchesUnknownDeniedPattern(e))}
+          >
+            🕵 Open Latest Unknown Denied
+          </Btn>
+          <Btn v="ghost" sz="xs" onClick={loadRecent}>⟳ Smart Refresh</Btn>
+        </div>
+      </Card>
 
       <div style={{ flex:1,overflowY:"auto" }}>
         {shown.length===0?<Empty icon="⬡" text="No events yet" sub="Events will appear when devices are connected"/>:(
@@ -2194,7 +2824,7 @@ function FRMonitorPage() {
               const cardId = ev?.cardId || meta?.cardId || meta?.cardNo || "—";
               const designation = ev?.designation || meta?.designation || "—";
               return (
-                <div key={(ev._id||ev.id||i)+i} onClick={()=>setSel(ev)} className={i<4&&!paused?"fade-in":undefined}
+                <div key={frMonitorDedupeKey(ev)} onClick={()=>setSel(ev)} className={i<4&&!paused?"fade-in":undefined}
                   style={{ background:TH.card,border:`2px solid ${ok?TH.green+"40":TH.red+"40"}`,borderRadius:13,padding:14,cursor:"pointer",position:"relative",overflow:"hidden",transition:"all .15s" }}
                   onMouseEnter={e=>{ e.currentTarget.style.transform="translateY(-3px)"; e.currentTarget.style.boxShadow=`0 10px 32px ${ok?TH.green+"20":TH.red+"20"}`; }}
                   onMouseLeave={e=>{ e.currentTarget.style.transform="none"; e.currentTarget.style.boxShadow="none"; }}>
@@ -2216,14 +2846,13 @@ function FRMonitorPage() {
                   <div style={{ display:"flex",gap:5,flexWrap:"wrap",marginBottom:9 }}>
                     <Badge color="blue" sm>{ev.authMode||"—"}</Badge>
                     {ok?<Badge color="green" sm>Granted</Badge>:<Badge color="red" sm>Denied</Badge>}
+                    {!ok && logRowMatchesUnknownDeniedPattern(ev) && <Badge color="amber" sm>AI Flag</Badge>}
                   </div>
-                  <div style={{ display:"flex",justifyContent:"space-between",paddingTop:9,borderTop:`1px solid ${TH.border}` }}>
-                    {[["Conf.",`${ev.confidence||ev.matchScore||"—"}%`,ok?TH.green:TH.red],["Resp.",`${ev.processingMs||ev.responseMs||"—"}ms`,TH.muted],[fT(ev.timestamp||ev.ts),"","",true]].map(([l,v,c,last])=>(
-                      <div key={l} style={{ textAlign:last?"right":"center" }}>
-                        <div style={{ fontSize:12,fontWeight:700,color:c||TH.muted,fontFamily:TH.mono }}>{last?l:v}</div>
-                        {!last&&<div style={{ fontSize:9,color:TH.muted,textTransform:"uppercase" }}>{l}</div>}
-                      </div>
-                    ))}
+                  <div style={{ display:"flex",justifyContent:"space-between",paddingTop:9,borderTop:`1px solid ${TH.border}`,alignItems:"center",gap:8 }}>
+                    <span style={{ fontSize:10,color:TH.muted }}>
+                      {ok ? "AI: normal pattern" : (logRowMatchesUnknownDeniedPattern(ev) ? "AI: unknown denied pattern" : "AI: denied event")}
+                    </span>
+                    <span style={{ fontSize:12,fontWeight:700,color:TH.text,fontFamily:TH.mono }}>{fT(logEventTime(ev))}</span>
                   </div>
                 </div>
               );
@@ -2252,11 +2881,11 @@ function FRMonitorPage() {
             <div>
               <div style={{ fontSize:17,fontWeight:700,color:TH.text,marginBottom:8 }}>{name(sel)}</div>
               {granted(sel)?<Badge color="green">✓ Access Granted</Badge>:<Badge color="red">✗ Access Denied</Badge>}
-              <div style={{ fontSize:12,color:TH.muted,marginTop:6,fontFamily:TH.mono }}>{fDT(sel.timestamp||sel.ts)}</div>
+              <div style={{ fontSize:12,color:TH.muted,marginTop:6,fontFamily:TH.mono }}>{fDT(logEventTime(sel))}</div>
             </div>
           </div>
           <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:9 }}>
-            {[["Pass Number",sel.employeeId||meta.employeeId],["Card Id (CSN)",sel.cardId||meta.cardId||meta.cardNo],["Employee Name",sel.employeeName||sel.name||meta.name],["Designation",sel.designation||meta.designation],["Department",sel.department||sel.dept||meta.department],["Division",sel.division||meta.division],["Access Level",sel.accessLevel||meta.accessLevel],["Cardholder Status",sel.cardholderStatus||meta.cardholderStatus],["Shift Schedule",sel.shiftSchedule||meta.shiftSchedule],["Pass Issue Date",sel.passIssueDate||meta.passIssueDate],["Pass Expiry Date",sel.passExpiryDate||meta.passExpiryDate],["Line Manager",sel.lineManager||meta.lineManager],["Zone",sel.zone],["Device",sel.deviceName||sel.device],["Auth Mode",sel.authMode],["Direction",sel.direction],["Confidence",sel.confidence?`${sel.confidence}%`:"—"],["Response",sel.processingMs?`${sel.processingMs}ms`:"—"],["Temperature",sel.temperature?`${sel.temperature}°C`:"—"]].map(([k,v])=>(
+            {[["Pass Number",sel.employeeId||meta.employeeId],["Card Id (CSN)",sel.cardId||meta.cardId||meta.cardNo],["Employee Name",sel.employeeName||sel.name||meta.name],["Designation",sel.designation||meta.designation],["Department",sel.department||sel.dept||meta.department],["Division",sel.division||meta.division],["Access Level",sel.accessLevel||meta.accessLevel],["Cardholder Status",sel.cardholderStatus||meta.cardholderStatus],["Shift Schedule",sel.shiftSchedule||meta.shiftSchedule],["Pass Issue Date",sel.passIssueDate||meta.passIssueDate],["Pass Expiry Date",sel.passExpiryDate||meta.passExpiryDate],["Line Manager",sel.lineManager||meta.lineManager],["Zone",sel.zone],["Device",sel.deviceName||sel.device],["Auth Mode",sel.authMode],["Direction",sel.direction],["Confidence",(() => { const n = accessLogNumericMetric(sel.confidence ?? sel.matchScore ?? sel.score); return n != null ? `${Math.round(n)}%` : "—"; })()],["Response",(() => { const n = accessLogNumericMetric(sel.processingMs ?? sel.responseMs ?? sel.latencyMs); return n != null ? `${Math.round(n)}ms` : "—"; })()],["Temperature",(() => { const n = accessLogNumericMetric(sel.temperature); return n != null ? `${Number(n).toFixed(1)}°C` : "—"; })()]].map(([k,v])=>(
               <div key={k} style={{ padding:"9px 12px",background:TH.surface,borderRadius:9,border:`1px solid ${TH.border}` }}>
                 <div style={{ fontSize:11,color:TH.muted,marginBottom:2 }}>{k}</div>
                 <div style={{ fontSize:13,fontWeight:600,color:TH.text }}>{v||"—"}</div>
@@ -2279,25 +2908,95 @@ function DevicesPage({ onNav }) {
   const { show } = useToast();
   const { data, loading, reload } = useFetch(()=>api.devices(),[],[]);
   const [sel,    setSel]    = useState(null);
+  const [edit,   setEdit]   = useState(null);
   const [search, setSearch] = useState("");
   const [tab,    setTab]    = useState("all");
   const [confirm,setConfirm]= useState(null);
 
-  const devs = (data||[]).filter(d=>{
-    if(search&&!(d.name+d.ip+d.zone).toLowerCase().includes(search.toLowerCase())) return false;
-    if(tab==="online"&&d.status!=="online") return false;
-    if(tab==="offline"&&d.status!=="offline") return false;
+  const deviceIssue = (d = {}) => {
+    const healthError = String(d?.healthError || "").trim();
+    if (healthError) return healthError;
+    const fwStatus = String(d?.firmwareStatus || "").trim();
+    if (fwStatus && !["ok", "healthy", "up_to_date", "up-to-date", "latest"].includes(fwStatus.toLowerCase())) {
+      return `Firmware: ${fwStatus}`;
+    }
+    const fw = String(d?.firmware || "").trim();
+    if (/outdated|unsupported|mismatch|deprecated|invalid|error/i.test(fw)) {
+      return `Firmware: ${fw}`;
+    }
+    return "";
+  };
+  const statusNorm = d => {
+    const raw = String(d?.status || "").toLowerCase().trim();
+    const isOnline = raw === "online" || raw === "connected";
+    const issue = deviceIssue(d);
+    if (isOnline && issue) return "warning";
+    if (isOnline) return "online";
+    return "offline";
+  };
+  const deviceList = (data || []).map(d => ({ ...d, _issue: deviceIssue(d), _statusNorm: statusNorm(d) }));
+  const devs = deviceList.filter(d=>{
+    const blob = `${d.name || ""}${d.ip || ""}${d.zone || ""}`.toLowerCase();
+    if(search && !blob.includes(search.toLowerCase())) return false;
+    if(tab==="online"&&d._statusNorm!=="online") return false;
+    if(tab==="warning"&&d._statusNorm!=="warning") return false;
+    if(tab==="offline"&&d._statusNorm!=="offline") return false;
     return true;
   });
   const devKey = d => d._id || d.deviceId || d.id || d.ip || d.name;
 
   const doSync=async id=>{
-    try { await api.deviceSync(id); show("Sync complete","success"); reload(); }
+    try {
+      const r = await api.deviceSync(id);
+      const inserted = Number(r?.sync?.inserted || 0);
+      if (r?.sidecar && !r.sidecar.ok) {
+        show(`Device reachable but GSDK link failed: ${r.sidecar.error || "Unknown error"}`, "warning");
+      } else {
+        show(inserted > 0 ? `Sync complete (${inserted} new logs)` : "Sync complete", "success");
+      }
+      window.dispatchEvent(new Event("acs:sync-complete"));
+      reload();
+    }
     catch(e){ show(e.message,"error"); }
   };
   const doDel=async id=>{
     try { await api.deviceDelete(id); show("Device removed","success"); reload(); setConfirm(null); setSel(null); }
     catch(e){ show(e.message,"error"); }
+  };
+  const openEdit = d => {
+    setEdit({
+      _key: devKey(d),
+      name: d.name || "",
+      model: d.model || "",
+      zone: d.zone || "",
+      placement: String(d.placement || d.direction || "entry").toLowerCase() === "exit" ? "exit" : "entry",
+      ip: d.ipAddr || d.ip || "",
+      port: String(d.port || 51211),
+      ssl: Boolean(d.ssl ?? d.sslEnabled ?? d.useSSL),
+    });
+  };
+  const saveEdit = async () => {
+    if (!edit?.ip || !edit?.name) {
+      show("Name and IP are required", "error");
+      return;
+    }
+    try {
+      await api.deviceUpdate(edit._key, {
+        name: edit.name,
+        model: edit.model,
+        zone: edit.zone,
+        placement: edit.placement || "entry",
+        ip: edit.ip,
+        ipAddr: edit.ip,
+        port: parseInt(edit.port, 10) || 51211,
+        ssl: !!edit.ssl,
+      });
+      show("Device updated", "success");
+      setEdit(null);
+      reload();
+    } catch (e) {
+      show(e.message, "error");
+    }
   };
 
   return (
@@ -2306,7 +3005,7 @@ function DevicesPage({ onNav }) {
         action={<><Btn v="ghost" sz="sm" onClick={()=>onNav("models")}>📋 Models</Btn><Btn onClick={()=>onNav("setup")} icon="⚙">Add Device</Btn></>}/>
 
       <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(150px,1fr))",gap:12,marginBottom:20 }}>
-        {[["🟢","Online",(data||[]).filter(d=>d.status==="online").length,TH.green],["🟡","Warning",(data||[]).filter(d=>d.status==="warning").length,TH.amber],["🔴","Offline",(data||[]).filter(d=>d.status==="offline").length,TH.red],["◫","Total",(data||[]).length,TH.blue]].map(([icon,label,val,c])=>(
+        {[["🟢","Online",deviceList.filter(d=>d._statusNorm==="online").length,TH.green],["🟡","Warning",deviceList.filter(d=>d._statusNorm==="warning").length,TH.amber],["🔴","Offline",deviceList.filter(d=>d._statusNorm==="offline").length,TH.red],["◫","Total",(data||[]).length,TH.blue]].map(([icon,label,val,c])=>(
           <StatCard key={label} icon={icon} label={label} value={val} color={c}/>
         ))}
       </div>
@@ -2315,23 +3014,27 @@ function DevicesPage({ onNav }) {
         <div style={{ padding:"12px 16px",borderBottom:`1px solid ${TH.border}`,display:"flex",gap:10,flexWrap:"wrap",alignItems:"center" }}>
           <SearchBar value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search device, IP, zone…" style={{ flex:1,minWidth:180 }}/>
           <div style={{ display:"flex",border:`1px solid ${TH.border}`,borderRadius:9,overflow:"hidden" }}>
-            {["all","online","offline"].map(s=>(
+            {["all","online","warning","offline"].map(s=>(
               <button key={s} onClick={()=>setTab(s)} style={{ padding:"7px 13px",fontSize:12,fontWeight:600,background:tab===s?TH.blue:"transparent",color:tab===s?"#fff":TH.muted,border:"none",cursor:"pointer",textTransform:"capitalize" }}>{s}</button>
             ))}
           </div>
         </div>
-        <Table loading={loading} headers={["Device","Model","Zone","IP","Status","Response","Enrolled","Actions"]} onRow={r=>setSel(r)}
+        <Table loading={loading} headers={["Device","Model","Zone","IP","Status","Response","Users on device","Actions"]} onRow={r=>setSel(r)}
           rows={devs.map(d=>({ key:devKey(d), d, cells:[
             <div style={{ display:"flex",gap:9,alignItems:"center" }}>
-              <div style={{ width:9,height:9,borderRadius:"50%",background:d.status==="online"?TH.green:d.status==="warning"?TH.amber:TH.red,flexShrink:0,boxShadow:`0 0 6px ${d.status==="online"?TH.green:d.status==="warning"?TH.amber:TH.red}` }}/>
-              <div><div style={{ fontWeight:600 }}>{d.name}</div><code style={{ fontSize:10,color:TH.muted }}>{devKey(d)}</code></div>
+              <div style={{ width:9,height:9,borderRadius:"50%",background:d._statusNorm==="online"?TH.green:d._statusNorm==="warning"?TH.amber:TH.red,flexShrink:0,boxShadow:`0 0 6px ${d._statusNorm==="online"?TH.green:d._statusNorm==="warning"?TH.amber:TH.red}` }}/>
+              <div>
+                <div style={{ fontWeight:600 }}>{d.name}</div>
+                <code style={{ fontSize:10,color:TH.muted }}>{devKey(d)}</code>
+                {d._statusNorm==="warning" && d._issue && <div style={{ fontSize:10,color:TH.amber,marginTop:2,maxWidth:260,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis" }} title={d._issue}>⚠ {d._issue}</div>}
+              </div>
             </div>,
             <span style={{ fontSize:12 }}>{d.model}</span>,
-            <span style={{ fontSize:12 }}>📍 {d.zone}</span>,
-            <code style={{ fontSize:12 }}>{d.ip}:{d.port||51211}</code>,
-            stBadge(d.status),
+            <span style={{ fontSize:12 }}>📍 {d.zone} <span style={{ color:TH.muted }}>· {String(d.placement || "entry").toLowerCase()==="exit"?"Exit":"Entrance"}</span></span>,
+            <code style={{ fontSize:12 }}>{d.ipAddr || d.ip}:{d.port||51211}</code>,
+            stBadge(d._statusNorm),
             <span style={{ fontSize:12,fontWeight:700,fontFamily:TH.mono,color:!d.responseMs?"inherit":d.responseMs<200?TH.green:d.responseMs<350?TH.amber:TH.red }}>{d.responseMs?`${d.responseMs}ms`:"—"}</span>,
-            <span style={{ fontSize:12 }}>{fNum(d.enrolled)||"0"}</span>,
+            <span style={{ fontSize:12 }} title="Not queried from reader by default — not the same as Face Enrollment in the app">{deviceReaderUserDisplay(d)}</span>,
             <div style={{ display:"flex",gap:5 }}>
               <Btn v="ghost" sz="xs" onClick={e=>{e.stopPropagation();doSync(devKey(d));}}>⟳</Btn>
               <Btn v="destructive" sz="xs" onClick={e=>{e.stopPropagation();setConfirm(devKey(d));}}>✕</Btn>
@@ -2339,14 +3042,41 @@ function DevicesPage({ onNav }) {
           ]}))}/>
       </Card>
 
-      {sel&&<Modal title={`Device — ${sel.d.name}`} onClose={()=>setSel(null)} footer={<div style={{ display:"flex",gap:8 }}><Btn sz="sm" onClick={()=>{doSync(devKey(sel.d));setSel(null);}}>⟳ Sync</Btn><Btn v="secondary" sz="sm">Edit</Btn><Btn v="destructive" sz="sm" onClick={()=>{setConfirm(devKey(sel.d));setSel(null);}}>Remove</Btn></div>}>
+      {sel&&<Modal title={`Device — ${sel.d.name}`} onClose={()=>setSel(null)} footer={<div style={{ display:"flex",gap:8 }}><Btn sz="sm" onClick={()=>{doSync(devKey(sel.d));setSel(null);}}>⟳ Sync</Btn><Btn v="secondary" sz="sm" onClick={()=>{openEdit(sel.d);setSel(null);}}>Edit</Btn><Btn v="destructive" sz="sm" onClick={()=>{setConfirm(devKey(sel.d));setSel(null);}}>Remove</Btn></div>}>
         <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:9 }}>
-          {[["ID",devKey(sel.d)],["Model",sel.d.model],["Serial",sel.d.serialNo],["Zone",sel.d.zone],["IP",sel.d.ip],["Port",String(sel.d.port||51211)],["Firmware",sel.d.firmware],["Status",sel.d.status?.toUpperCase()],["SSL",sel.d.sslEnabled?"Yes":"No"],["Response",sel.d.responseMs?`${sel.d.responseMs}ms`:"—"],["Enrolled",fNum(sel.d.enrolled)],["Last Sync",fDT(sel.d.lastSync)]].map(([k,v])=>(
+          {[["ID",devKey(sel.d)],["Model",sel.d.model],["Serial",sel.d.serialNo],["Zone",sel.d.zone],["Placement",String(sel.d.placement || "entry").toLowerCase()==="exit"?"Exit":"Entrance"],["IP",sel.d.ipAddr || sel.d.ip],["Port",String(sel.d.port||51211)],["Firmware",sel.d.firmware],["Status",(sel.d._statusNorm || String(sel.d.status || "").toLowerCase() || "offline").toUpperCase()],["gRPC TLS to gateway",(sel.d.ssl ?? sel.d.sslEnabled ?? sel.d.useSSL) ? "Yes" : "No"],["Response",sel.d.responseMs?`${sel.d.responseMs}ms`:"—"],["Users on reader",deviceReaderUserDisplay(sel.d)],["Last Sync",fDT(sel.d.lastSync || sel.d.lastCheckedAt || sel.d.lastConnectedAt)],...(sel.d.healthError ? [["Health detail", String(sel.d.healthError)]] : [])].map(([k,v])=>(
             <div key={k} style={{ padding:"9px 12px",background:TH.surface,borderRadius:9,border:`1px solid ${TH.border}` }}>
               <div style={{ fontSize:11,color:TH.muted,marginBottom:2 }}>{k}</div>
               <div style={{ fontSize:13,fontWeight:600,color:TH.text,fontFamily:["ID","IP","Port","Response"].includes(k)?TH.mono:"inherit" }}>{v||"—"}</div>
             </div>
           ))}
+        </div>
+      </Modal>}
+      {edit&&<Modal title={`Edit Device — ${edit.name || edit._key}`} onClose={()=>setEdit(null)} footer={<div style={{ display:"flex",gap:8,justifyContent:"flex-end" }}><Btn v="ghost" sz="sm" onClick={()=>setEdit(null)}>Cancel</Btn><Btn sz="sm" onClick={saveEdit}>Save</Btn></div>}>
+        <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:12 }}>
+          <Field label="Device Name" required><Input value={edit.name} onChange={e=>setEdit(p=>({ ...p, name:e.target.value }))}/></Field>
+          <Field label="Model"><Input value={edit.model} onChange={e=>setEdit(p=>({ ...p, model:e.target.value }))}/></Field>
+          <Field label="Zone"><Input value={edit.zone} onChange={e=>setEdit(p=>({ ...p, zone:e.target.value }))}/></Field>
+          <Field label="Placement">
+            <Sel value={edit.placement || "entry"} onChange={e=>setEdit(p=>({ ...p, placement:e.target.value }))} options={[
+              { value:"entry", label:"Entrance (inside on scan)" },
+              { value:"exit", label:"Exit (outside on scan)" },
+            ]}/>
+          </Field>
+          <Field label="IP Address" required><Input value={edit.ip} onChange={e=>setEdit(p=>({ ...p, ip:e.target.value }))}/></Field>
+          <Field label="Port"><Input value={edit.port} onChange={e=>setEdit(p=>({ ...p, port:e.target.value }))}/></Field>
+          <Field label="Security">
+            <div style={{ display:"flex",gap:14,paddingTop:8 }}>
+              <label style={{ display:"flex",gap:8,alignItems:"center",cursor:"pointer" }}>
+                <input type="radio" name="editSsl" checked={!!edit.ssl} onChange={()=>setEdit(p=>({ ...p, ssl:true }))} style={{ accentColor:TH.blue }}/>
+                <span style={{ fontSize:13,color:TH.text }}>SSL/TLS</span>
+              </label>
+              <label style={{ display:"flex",gap:8,alignItems:"center",cursor:"pointer" }}>
+                <input type="radio" name="editSsl" checked={!edit.ssl} onChange={()=>setEdit(p=>({ ...p, ssl:false }))} style={{ accentColor:TH.blue }}/>
+                <span style={{ fontSize:13,color:TH.text }}>No SSL</span>
+              </label>
+            </div>
+          </Field>
         </div>
       </Modal>}
 
@@ -2358,6 +3088,26 @@ function DevicesPage({ onNav }) {
 /* ═══════════════════════════════════════════════════════════════════════
    DEVICE SETUP WIZARD
 ═══════════════════════════════════════════════════════════════════════ */
+function emptyDeviceWizardForm() {
+  return {
+    name: "",
+    model: "BioStation 3",
+    deviceId: "",
+    ip: "",
+    port: "",
+    zone: "",
+    placement: "entry",
+    ssl: true,
+    liveness: true,
+    apb: true,
+    doorSec: "3",
+    mask: "allow",
+    offlineBuf: true,
+    authMode: "Face Only",
+    testResult: null
+  };
+}
+
 const DM = [
   {model:"BioStation 3",      code:"BS3",  face:true,card:true,pin:true,mobile:true,npu:true, ip65:true },
   {model:"BioStation A2 Plus",code:"BSA2", face:true,card:true,pin:true,mobile:false,npu:false,ip65:true},
@@ -2368,6 +3118,26 @@ const DM = [
   {model:"XPass 2",           code:"XP2",  face:false,card:true,pin:false,mobile:false,npu:false,ip65:true},
   {model:"BioStation L2",     code:"BSL2", face:false,card:true,pin:true,mobile:false,npu:false,ip65:false},
 ];
+/** Sidecar `/devices/test` returns `devices` as an array of objects — never use String(array of objects). */
+function formatDeviceTestField(_key, v) {
+  if (v === undefined || v === null) return "—";
+  if (Array.isArray(v)) {
+    if (!v.length) return "None";
+    if (typeof v[0] === "object" && v[0] !== null) {
+      return v
+        .map((d) => {
+          const id = d.deviceid ?? d.deviceId ?? d.id ?? "?";
+          const ip = d.ipaddr ?? d.ipAddr ?? d.ip ?? "";
+          return ip ? `${id} @ ${ip}` : String(id);
+        })
+        .join(" · ");
+    }
+    return v.join(", ");
+  }
+  if (typeof v === "object") return JSON.stringify(v);
+  return String(v);
+}
+
 function DeviceSetupPage() {
   const { show } = useToast();
   const { data:zData } = useFetch(()=>api.zones(),[],[]);
@@ -2376,29 +3146,37 @@ function DeviceSetupPage() {
   const [tested,  setTested]  = useState(false);
   const [saving,  setSaving]  = useState(false);
   const [done,    setDone]    = useState(null);
-  const [form,    setForm]    = useState({
-    name:"",model:"BioStation 3",ip:"",port:"51211",zone:"",ssl:true,
-    liveness:true,apb:true,doorSec:"3",mask:"allow",offlineBuf:true,
-    authMode:"Face Only",testResult:null,
-  });
+  const [form,    setForm]    = useState(() => emptyDeviceWizardForm());
   const zoneOptions = useMemo(() => {
     const rows = Array.isArray(zData) ? zData : [];
-    return rows
+    const names = rows
       .map((z) => String(z?.name || "").trim())
       .filter(Boolean)
       .map((name) => ({ value:name, label:name }));
+    if (!names.length) {
+      return [{ value: "", label: "No zones yet — add under Locations" }];
+    }
+    return [{ value: "", label: "Select a zone…" }, ...names];
   }, [zData]);
-  useEffect(() => {
-    if (!form.zone && zoneOptions.length) ff("zone", zoneOptions[0].value);
-  }, [form.zone, zoneOptions]);
   const ff = (k,v) => setForm(p=>({...p,[k]:v}));
+  const modelIdx = Math.max(0, DM.findIndex((m) => m.model === form.model));
+  const setModelAt = (idx) => {
+    const next = DM[(idx + DM.length) % DM.length];
+    ff("model", next.model);
+  };
   const STEPS = ["1. Network","2. Test","3. Settings","4. Auth","5. Confirm"];
 
   const runTest = async () => {
     if(!form.ip){ show("Enter IP first","error"); return; }
     setTesting(true); ff("testResult",null);
     try {
-      const r = await api.deviceTest({ ip:form.ip, port:parseInt(form.port)||51211, ssl:form.ssl });
+      const r = await api.deviceTest({
+        deviceId: String(form.deviceId || "").trim() || undefined,
+        ip: form.ip,
+        port: parseInt(form.port, 10) || 51211,
+        ssl: form.ssl,
+        useSSL: form.ssl
+      });
       ff("testResult",{ok:true,...r}); setTested(true);
       show("Connection successful!","success");
     } catch(e) {
@@ -2409,9 +3187,13 @@ function DeviceSetupPage() {
   const save = async () => {
     setSaving(true);
     try {
+      const normalizedDeviceId = String(form.deviceId || "").trim();
       const r = await api.deviceConnect({
+        deviceId: normalizedDeviceId || undefined,
+        supremaDeviceId: normalizedDeviceId || undefined,
+        gatewayId: normalizedDeviceId || undefined,
         name:form.name,model:form.model,ip:form.ip,port:parseInt(form.port)||51211,
-        zone:form.zone,ssl:form.ssl,authMode:form.authMode,
+        zone:form.zone,placement:form.placement,ssl:form.ssl,authMode:form.authMode,
         settings:{liveness:form.liveness,apb:form.apb,doorSec:parseInt(form.doorSec),mask:form.mask,offlineBuf:form.offlineBuf},
       });
       setDone(r);
@@ -2426,7 +3208,7 @@ function DeviceSetupPage() {
         <div style={{ fontSize:24,fontWeight:800,color:TH.green,marginBottom:8 }}>Device Added!</div>
         <div style={{ fontSize:14,color:TH.muted,marginBottom:20 }}>{form.name} is connected and syncing with G-SDK.</div>
         <div style={{ display:"flex",gap:10,justifyContent:"center" }}>
-          <Btn v="ghost" onClick={()=>{setDone(null);setStep(1);setTested(false);setForm(p=>({...p,name:"",ip:"",testResult:null}));}}>Add Another</Btn>
+          <Btn v="ghost" onClick={()=>{setDone(null);setStep(1);setTested(false);setForm(emptyDeviceWizardForm());}}>Add Another</Btn>
         </div>
       </GlassCard>
     </div>
@@ -2474,18 +3256,59 @@ function DeviceSetupPage() {
             ))}
           </GlassCard>
           <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:16 }}>
-            <Field label="Device Name" required hint="e.g. Main Entrance A"><Input value={form.name} onChange={e=>ff("name",e.target.value)} placeholder="Main Entrance A"/></Field>
-            <Field label="Model"><Sel value={form.model} onChange={e=>ff("model",e.target.value)} options={DM.map(m=>({value:m.model,label:m.model}))}/></Field>
-            <Field label="IP Address" required hint="Default: 192.168.1.110"><Input value={form.ip} onChange={e=>ff("ip",e.target.value)} placeholder="192.168.10.100"/></Field>
-            <Field label="Port" hint="51211 clear · 51212 SSL"><Input value={form.port} onChange={e=>ff("port",e.target.value)} placeholder="51211"/></Field>
-            <Field label="Zone" hint="Exact zones from Locations">
-              <Sel
-                value={form.zone}
-                onChange={e=>ff("zone",e.target.value)}
-                options={zoneOptions.length ? zoneOptions : [{ value:"", label:"No zones configured" }]}
+            <Field label="Device Name" required hint="e.g. Main Entrance A"><Input value={form.name} onChange={e=>ff("name",e.target.value)} placeholder="e.g. Main Entrance A" autoComplete="off"/></Field>
+            <Field label="Model">
+              <div style={{ display:"flex",gap:8,alignItems:"center" }}>
+                <Btn v="ghost" sz="xs" onClick={()=>setModelAt(modelIdx - 1)}>←</Btn>
+                <Input value={form.model} readOnly style={{ textAlign:"center",fontWeight:700 }}/>
+                <Btn v="ghost" sz="xs" onClick={()=>setModelAt(modelIdx + 1)}>→</Btn>
+              </div>
+              <div style={{ display:"flex",gap:6,flexWrap:"wrap",marginTop:8 }}>
+                {DM.map((m) => (
+                  <button
+                    key={m.model}
+                    type="button"
+                    onClick={() => ff("model", m.model)}
+                    style={{
+                      border:`1px solid ${form.model===m.model?TH.blue:TH.border}`,
+                      background:form.model===m.model?TH.blueDim:TH.surface,
+                      color:form.model===m.model?TH.blue:TH.muted,
+                      padding:"4px 8px",
+                      borderRadius:999,
+                      fontSize:11,
+                      cursor:"pointer"
+                    }}
+                  >
+                    {m.code}
+                  </button>
+                ))}
+              </div>
+            </Field>
+            <Field label="Device ID" required hint="Suprema numeric gateway device ID (recommended for reliable matching)">
+              <Input
+                value={form.deviceId}
+                onChange={e=>ff("deviceId", e.target.value.replace(/[^\d]/g, ""))}
+                placeholder="e.g. 538231609"
+                inputMode="numeric"
+                autoComplete="off"
               />
             </Field>
-            <Field label="Security"><div style={{ display:"flex",flexDirection:"column",gap:8,marginTop:6 }}>
+            <Field label="IP Address" required hint="From device: Settings → Network"><Input value={form.ip} onChange={e=>ff("ip",e.target.value)} placeholder="192.168.x.x" autoComplete="off"/></Field>
+            <Field label="Port" hint="51211 clear · 51212 SSL (empty = 51211)"><Input value={form.port} onChange={e=>ff("port",e.target.value)} placeholder="51211" autoComplete="off"/></Field>
+            <Field label="Zone" hint="Define zones under Locations if missing">
+              <Sel value={form.zone} onChange={e=>ff("zone",e.target.value)} options={zoneOptions}/>
+            </Field>
+            <Field label="Device Placement" hint="Used for On-Premises presence workflow">
+              <Sel
+                value={form.placement}
+                onChange={e=>ff("placement",e.target.value)}
+                options={[
+                  { value:"entry", label:"Entrance (employee becomes inside)" },
+                  { value:"exit", label:"Exit (employee becomes outside)" }
+                ]}
+              />
+            </Field>
+            <Field label="Security" hint="BioStation 3: typically port 51211 without TLS, or 51212 with TLS — port must match this setting"><div style={{ display:"flex",flexDirection:"column",gap:8,marginTop:6 }}>
               {[["true","SSL/TLS Encrypted"],["false","No SSL (testing)"]].map(([v,l])=>(
                 <label key={v} style={{ display:"flex",gap:9,alignItems:"center",cursor:"pointer" }}>
                   <input type="radio" name="ssl" value={v} checked={String(form.ssl)===v} onChange={()=>ff("ssl",v==="true")} style={{ accentColor:TH.blue }}/>
@@ -2494,7 +3317,7 @@ function DeviceSetupPage() {
               ))}
             </div></Field>
           </div>
-          <div style={{ display:"flex",justifyContent:"flex-end" }}><Btn disabled={!form.ip||!form.name||!form.zone} onClick={()=>setStep(2)}>Continue →</Btn></div>
+          <div style={{ display:"flex",justifyContent:"flex-end" }}><Btn disabled={!form.ip||!form.name||!form.deviceId||!form.zone} onClick={()=>setStep(2)}>Continue →</Btn></div>
         </div>}
 
         {/* Step 2 */}
@@ -2504,7 +3327,7 @@ function DeviceSetupPage() {
           <div style={{ padding:14,background:TH.surface,borderRadius:10,border:`1px solid ${TH.border}` }}>
             <div style={{ display:"flex",gap:12,alignItems:"center",marginBottom:14,flexWrap:"wrap" }}>
               <span style={{ fontSize:13,color:TH.muted }}>Target:</span>
-              <code style={{ color:TH.blue }}>{form.ip}:{form.port}</code>
+              <code style={{ color:TH.blue }}>{form.ip}:{form.port || "51211"}</code>
               <Badge color={form.ssl?"green":"amber"}>{form.ssl?"SSL/TLS":"No SSL"}</Badge>
             </div>
             <Btn onClick={runTest} disabled={testing} icon={testing?<span className="spin">⟳</span>:"🔌"}>{testing?"Testing…":"Test Connection"}</Btn>
@@ -2514,9 +3337,9 @@ function DeviceSetupPage() {
               <div style={{ fontSize:14,fontWeight:700,color:TH.green,marginBottom:10 }}>✓ Connected!</div>
               <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:7 }}>
                 {Object.entries(form.testResult).filter(([k])=>k!=="ok").map(([k,v])=>(
-                  <div key={k} style={{ display:"flex",justifyContent:"space-between",padding:"6px 10px",background:"rgba(0,0,0,.12)",borderRadius:7 }}>
-                    <span style={{ fontSize:12,color:TH.muted,textTransform:"capitalize" }}>{k}</span>
-                    <span style={{ fontSize:12,fontWeight:600,color:TH.text,fontFamily:TH.mono }}>{String(v)}</span>
+                  <div key={k} style={{ display:"flex",justifyContent:"space-between",gap:10,padding:"6px 10px",background:"rgba(0,0,0,.12)",borderRadius:7,alignItems:"flex-start" }}>
+                    <span style={{ fontSize:12,color:TH.muted,textTransform:"capitalize",flexShrink:0 }}>{k}</span>
+                    <span style={{ fontSize:12,fontWeight:600,color:TH.text,fontFamily:k==="devices"?TH.text:TH.mono,textAlign:"right",wordBreak:"break-word" }}>{formatDeviceTestField(k, v)}</span>
                   </div>
                 ))}
               </div>
@@ -2583,7 +3406,7 @@ function DeviceSetupPage() {
         {step===5&&<div style={{ display:"flex",flexDirection:"column",gap:12 }}>
           <div><h3 style={{ fontSize:17,fontWeight:800,color:TH.text,marginBottom:5 }}>Review & Save</h3></div>
           <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:8 }}>
-            {[["Name",form.name],["Model",form.model],["IP",form.ip],["Port",form.port],["Zone",form.zone],["SSL",form.ssl?"Yes":"No"],["Auth Mode",form.authMode],["Liveness",form.liveness?"On":"Off"],["Anti-Passback",form.apb?"On":"Off"],["Door",`${form.doorSec}s`],["Mask",form.mask],["Buffer",form.offlineBuf?"On":"Off"]].map(([k,v])=>(
+            {[["Name",form.name],["Model",form.model],["IP",form.ip],["Port",form.port],["Zone",form.zone],["Placement",form.placement==="exit"?"Exit":"Entrance"],["SSL",form.ssl?"Yes":"No"],["Auth Mode",form.authMode],["Liveness",form.liveness?"On":"Off"],["Anti-Passback",form.apb?"On":"Off"],["Door",`${form.doorSec}s`],["Mask",form.mask],["Buffer",form.offlineBuf?"On":"Off"]].map(([k,v])=>(
               <div key={k} style={{ display:"flex",justifyContent:"space-between",padding:"8px 12px",background:TH.surface,borderRadius:8,border:`1px solid ${TH.border}` }}>
                 <span style={{ fontSize:12,color:TH.muted }}>{k}</span>
                 <span style={{ fontSize:12,fontWeight:700,color:TH.text }}>{v}</span>
@@ -2620,6 +3443,8 @@ function LogsPage({ onNav }) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
   const [todayOnly, setTodayOnly] = useState(false);
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
   const [unknownDeniedOnly, setUnknownDeniedOnly] = useState(false);
   const [page,   setPage]   = useState(1);
   const [sel,    setSel]    = useState(null);
@@ -2627,6 +3452,30 @@ function LogsPage({ onNav }) {
   const [unknownEmpForm, setUnknownEmpForm] = useState(null);
   const [unknownVisForm, setUnknownVisForm] = useState(null);
   const PER = 20;
+  const formatDateDMY = (value = "") => {
+    const digits = String(value || "").replace(/\D/g, "").slice(0, 8);
+    if (!digits) return "";
+    if (digits.length <= 2) return digits;
+    if (digits.length <= 4) return `${digits.slice(0, 2)}/${digits.slice(2)}`;
+    return `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(-2)}`;
+  };
+  const isoToDMY = (iso = "") => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ""));
+    if (!m) return "";
+    return `${m[3]}/${m[2]}/${m[1].slice(-2)}`;
+  };
+  const dmyToISO = (dmy = "") => {
+    const m = /^(\d{2})\/(\d{2})\/(\d{2}|\d{4})$/.exec(String(dmy || "").trim());
+    if (!m) return "";
+    const dd = Number(m[1]);
+    const mm = Number(m[2]);
+    const yyyy = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
+    if (!Number.isFinite(dd) || !Number.isFinite(mm) || !Number.isFinite(yyyy)) return "";
+    if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return "";
+    return `${String(yyyy).padStart(4, "0")}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+  };
+  const fromDateIso = dmyToISO(fromDate);
+  const toDateIso = dmyToISO(toDate);
 
   useEffect(() => {
     try {
@@ -2640,26 +3489,163 @@ function LogsPage({ onNav }) {
     } catch {}
   }, []);
 
-  const p = { page, limit:PER, ...(filter!=="all"&&{granted:filter==="granted"}), ...(search&&{search}), ...(todayOnly&&{today:1}), ...(unknownDeniedOnly&&{unknownDenied:1}) };
-  const { data, loading, reload } = useFetch(()=>api.logs(p), [page,filter,search,todayOnly,unknownDeniedOnly], {logs:[],total:0});
+  const p = { page, limit:PER, ...(filter!=="all"&&{granted:filter==="granted"}), ...(search&&{search}), ...(todayOnly&&{today:1}), ...(fromDateIso&&{fromDate:fromDateIso}), ...(toDateIso&&{toDate:toDateIso}), ...(unknownDeniedOnly&&{unknownDenied:1}) };
+  const { data, loading, reload } = useFetch(()=>api.logs(p), [page,filter,search,todayOnly,fromDate,toDate,unknownDeniedOnly], {logs:[],total:0});
+
   const { data:stats } = useFetch(()=>api.logStats(), [], null);
   const { data:empMeta } = useFetch(()=>api.employees({ limit:500 }), [], { employees:[] });
   const { data:visMeta } = useFetch(()=>api.visitors({ limit:500 }), [], { visitors:[] });
 
   useWS(useCallback(msg=>{
-    if(msg.type==="ACCESS_EVENT") setLive(prev=>[msg.data,...prev.slice(0,99)]);
+    if (msg.type==="ACCESS_EVENT") setLive(prev=>[msg.data,...prev.slice(0,99)]);
   },[]));
+  const logKey = useCallback((l) => String(
+    l?._id ||
+    `${l?.employeeId || l?.employeeName || l?.name || "unknown"}-${l?.timestamp || l?.ts || l?.createdAt || ""}-${l?.eventType || ""}`
+  ), []);
   useEffect(() => {
-    const onSynced = () => {
-      reload();
-      setLive([]);
+    const onSynced = async () => {
+      if (page !== 1) return;
+      try {
+        const fresh = await api.logs({ ...p, page:1, limit:PER });
+        const rows = fresh?.logs || [];
+        if (!rows.length) return;
+        setLive((prev) => {
+          const known = new Set([...(data?.logs || []), ...prev].map(logKey));
+          const incoming = rows.filter((r) => !known.has(logKey(r)));
+          if (!incoming.length) return prev;
+          return [...incoming, ...prev].slice(0, 100);
+        });
+      } catch {}
     };
     window.addEventListener("acs:sync-complete", onSynced);
     return () => window.removeEventListener("acs:sync-complete", onSynced);
-  }, [reload]);
+  }, [page, p, data?.logs, logKey]);
+  const logTsMs = useCallback((l) => {
+    const t = logEventTime(l);
+    const d = t ? new Date(t) : null;
+    const ms = d && !Number.isNaN(d.getTime()) ? d.getTime() : 0;
+    return ms;
+  }, []);
 
-  const merged = page===1 ? [...live.slice(0,Math.max(0,PER-(data?.logs?.length||0))), ...(data?.logs||[])] : (data?.logs||[]);
-  const logPhoto = l => l?.photo || l?.photoUrl || l?.image || l?.imageUrl || l?.faceImage || l?.facePhoto || l?.snapshot || l?.snapshotUrl || l?.capture || l?.captureUrl || null;
+  useEffect(() => {
+    if (page !== 1) return undefined;
+    const tick = () => {
+      api.pullEvents().catch(() => {});
+      api
+        .logs({ ...p, page: 1, limit: PER })
+        .then((fresh) => {
+          const rows = fresh?.logs || [];
+          if (!rows.length) return;
+          setLive((prev) => {
+            const known = new Set([...(data?.logs || []), ...prev].map(logKey));
+            const incoming = rows.filter((r) => !known.has(logKey(r)));
+            if (!incoming.length) return prev;
+            return [...incoming, ...prev].slice(0, 100);
+          });
+        })
+        .catch(() => {});
+    };
+    tick();
+    const timer = setInterval(tick, 2500);
+    return () => clearInterval(timer);
+  }, [page, p, data?.logs, logKey]);
+
+  /** Page 1: merge WS/poll "live" with server page — never cap live to 0 when the server returns a full page (that hid realtime rows). */
+  const merged = page === 1
+    ? (() => {
+        const server = data?.logs || [];
+        const keys = new Set(server.map(logKey));
+        const fetchParams = { filter, todayOnly, unknownDeniedOnly, search, fromDate: fromDateIso, toDate: toDateIso };
+        const fromLive = (live || []).filter(
+          (l) => !keys.has(logKey(l)) && liveLogMatchesFetchParams(l, fetchParams)
+        );
+        const combined = [...fromLive, ...server];
+        combined.sort((a, b) => logTsMs(b) - logTsMs(a));
+        /**
+         * Same Suprema event often appears twice (WebSocket insert snapshot vs GET /logs enriched).
+         * Old logic dropped duplicates by keep-first-after-sort — the WS row could sort before the API row,
+         * leaving Card/Designation/Division empty until full page refresh cleared `live`.
+         */
+        const deduped = [];
+        const sidSlot = new Map();
+        for (const l of combined) {
+          const sid = Number(l?.supremaLogId || 0);
+          if (sid > 0) {
+            const i = sidSlot.get(sid);
+            if (i !== undefined) {
+              deduped[i] = mergeAccessLogSnapshots(deduped[i], l);
+              continue;
+            }
+            sidSlot.set(sid, deduped.length);
+          }
+          deduped.push({ ...l });
+        }
+        return deduped.slice(0, PER);
+      })()
+    : (data?.logs || []);
+
+  /** Same employee row as enrolled-photo lookup — fills Card/Designation/Division when API row missed enrichment after refresh. */
+  const mergeLogEmployeeFields = useCallback(
+    (rows) => {
+      const emps = empMeta?.employees || [];
+      if (!emps.length || !rows?.length) return rows;
+      return rows.map((l) => {
+        const eid = String(l?.employeeId ?? "").trim();
+        const enm = String(l?.employeeName ?? l?.name ?? "")
+          .trim()
+          .toLowerCase();
+        const emp = emps.find((e) => {
+          const xe = String(e?.employeeId ?? "").trim();
+          const xel = String(e?.name ?? "")
+            .trim()
+            .toLowerCase();
+          if (eid && xe === eid) return true;
+          if (
+            eid &&
+            xe &&
+            !Number.isNaN(Number(eid)) &&
+            !Number.isNaN(Number(xe)) &&
+            Number(eid) === Number(xe)
+          )
+            return true;
+          if (enm && xel === enm) return true;
+          return false;
+        });
+        if (!emp) return l;
+        return {
+          ...l,
+          cardId: l.cardId || emp.cardId || emp.cardNo || "",
+          designation: l.designation || emp.designation || "",
+          division: l.division || emp.division || "",
+          department: l.department || l.dept || emp.department || "",
+          dept: l.dept || emp.department || ""
+        };
+      });
+    },
+    [empMeta]
+  );
+  const rowsForTable = mergeLogEmployeeFields(merged);
+  const ai = useMemo(() => accessLogAiInsights(rowsForTable), [rowsForTable]);
+
+  const logPhoto = l =>
+    l?.photo ||
+    l?.photoUrl ||
+    l?.image ||
+    l?.imageUrl ||
+    l?.faceImage ||
+    l?.facePhoto ||
+    l?.snapshot ||
+    l?.snapshotUrl ||
+    l?.capture ||
+    l?.captureUrl ||
+    (l?.jpgimage ? `data:image/jpeg;base64,${l.jpgimage}` : null) ||
+    null;
+  const logEnrollmentPhoto = l =>
+    l?.enrollmentPhoto ||
+    l?.enrolledPhoto ||
+    l?.profilePhoto ||
+    null;
   const enrolledPhoto = useCallback((l) => {
     const eid = String(l?.employeeId || "").trim().toLowerCase();
     const enm = String(l?.employeeName || l?.name || "").trim().toLowerCase();
@@ -2668,7 +3654,7 @@ function LogsPage({ onNav }) {
       const xnm = String(x?.name || "").trim().toLowerCase();
       return (eid && eid === xid) || (enm && enm === xnm);
     });
-    return src?.photo || src?.photoUrl || src?.image || src?.imageUrl || src?.facePhoto || src?.faceImage || src?.snapshot || src?.snapshotUrl || null;
+    return logEnrollmentPhoto(l) || src?.photo || src?.photoUrl || src?.image || src?.imageUrl || src?.facePhoto || src?.faceImage || src?.snapshot || src?.snapshotUrl || null;
   }, [empMeta, visMeta]);
   const isDenied = l => !(l?.accessGranted ?? l?.granted);
   const isUnknownDenied = l => {
@@ -2680,55 +3666,11 @@ function LogsPage({ onNav }) {
 
   const doExport = async fmt => {
     try {
-      const res = await api.exportData({format:fmt,filters:{granted:filter!=="all"?filter==="granted":undefined,search,today:todayOnly?1:undefined,unknownDenied:unknownDeniedOnly?1:undefined}});
+      const res = await api.exportData({format:fmt,filters:{granted:filter!=="all"?filter==="granted":undefined,search,today:todayOnly?1:undefined,fromDate:fromDateIso||undefined,toDate:toDateIso||undefined,unknownDenied:unknownDeniedOnly?1:undefined}});
       await saveDownloadResponse(res, `access-logs-${fmt}`);
       show("Export downloaded","success");
     }
     catch(e){ show(e.message,"error"); }
-  };
-  const addSampleUnknownDenied = async () => {
-    try {
-      await api.logSimUnknownDenied();
-      setUnknownDeniedOnly(true);
-      setTodayOnly(true);
-      setPage(1);
-      reload();
-      show("Sample unknown denied event added.","success");
-    } catch (e) {
-      if (String(e?.message || "").toLowerCase().includes("not found")) {
-        const uid = `UNKNOWN-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2,6).toUpperCase()}`;
-        const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'><rect width='100%' height='100%' fill='#0f172a'/><circle cx='120' cy='84' r='42' fill='#334155'/><rect x='48' y='136' width='144' height='72' rx='36' fill='#334155'/><text x='120' y='228' fill='#f8fafc' font-size='14' text-anchor='middle' font-family='Arial'>Unknown Face</text></svg>`;
-        const photo = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
-        const nowIso = new Date().toISOString();
-        const sample = {
-          _id: `local-${Date.now()}`,
-          eventType: "ACCESS_DENIED",
-          accessGranted: false,
-          granted: false,
-          employeeId: uid,
-          employeeName: uid,
-          zone: "Main Entrance",
-          device: "Demo Camera",
-          authMode: "Face Only",
-          confidence: 44,
-          processingMs: 182,
-          temperature: 36.8,
-          direction: "entry",
-          photo,
-          facePhoto: photo,
-          createdAt: nowIso,
-          timestamp: nowIso,
-          ts: nowIso,
-        };
-        setLive(prev => [sample, ...prev.slice(0, 99)]);
-        setUnknownDeniedOnly(true);
-        setTodayOnly(true);
-        setPage(1);
-        show("Sample added locally (backend route not available on active server).","info");
-        return;
-      }
-      show(e.message,"error");
-    }
   };
   const openUnknownAsEmployee = l => {
     const uid = String(l?.employeeId || l?.employeeName || l?.name || `UNKNOWN-${Date.now().toString(36).toUpperCase()}`).trim();
@@ -2811,26 +3753,219 @@ function LogsPage({ onNav }) {
   return (
     <div>
       <PageHeader title="Access Logs" sub={`${fNum(data?.total||0)} total events`}
-        action={<><Btn v="amber" sz="sm" onClick={addSampleUnknownDenied}>＋ Sample Unknown</Btn><Btn v="ghost" sz="sm" onClick={()=>doExport("excel")}>⬇ Excel</Btn><Btn v="ghost" sz="sm" onClick={()=>doExport("csv")}>⬇ CSV</Btn><Btn v="ghost" sz="xs" onClick={reload}>⟳</Btn></>}/>
+        action={<><Btn v="ghost" sz="sm" onClick={()=>doExport("excel")}>⬇ Excel</Btn><Btn v="ghost" sz="sm" onClick={()=>doExport("csv")}>⬇ CSV</Btn><Btn v="ghost" sz="xs" onClick={reload}>⟳</Btn></>}/>
       <div style={{ display:"flex",gap:10,marginBottom:16,flexWrap:"wrap",alignItems:"center" }}>
         <SearchBar value={search} onChange={e=>{setSearch(e.target.value);setPage(1);}} placeholder="Employee, pass no, card id, designation, zone…" style={{ flex:"1 1 240px" }}/>
-        <Sel value={filter} onChange={e=>{setFilter(e.target.value);setPage(1);}} style={{ width:150 }} options={[{value:"all",label:"All"},{value:"granted",label:"Granted"},{value:"denied",label:"Denied"}]}/>
-        <Btn v={todayOnly?"primary":"ghost"} sz="sm" onClick={()=>{setTodayOnly(v=>!v);setPage(1);}}>{todayOnly?"Today Only: ON":"Today Only"}</Btn>
-        <Btn v={unknownDeniedOnly?"danger":"ghost"} sz="sm" onClick={()=>{setUnknownDeniedOnly(v=>!v);setPage(1);}}>
+        <div style={{ display:"flex",border:`1px solid ${TH.border}`,borderRadius:9,overflow:"hidden" }}>
+          {[["all","All"],["granted","Granted"],["denied","Denied"]].map(([v,l])=>(
+            <button
+              key={v}
+              onClick={()=>{
+                setFilter(v);
+                setUnknownDeniedOnly(false);
+                setPage(1);
+              }}
+              style={{
+                padding:"7px 13px",
+                fontSize:12,
+                fontWeight:600,
+                background:filter===v?TH.blue:"transparent",
+                color:filter===v?"#fff":TH.muted,
+                border:"none",
+                cursor:"pointer"
+              }}
+            >
+              {l}
+            </button>
+          ))}
+        </div>
+        <div style={{ display:"grid",gridTemplateColumns:"1fr 46px",gap:8 }}>
+          <Input
+            value={fromDate}
+            onChange={e=>{
+              setFromDate(formatDateDMY(e.target.value));
+              setTodayOnly(false);
+              setPage(1);
+            }}
+            placeholder="dd/mm/yy"
+            pattern="\d{2}/\d{2}/\d{2}"
+            style={{ width:130 }}
+            title="From date (dd/mm/yy)"
+          />
+          <input
+            type="date"
+            value={fromDateIso}
+            onChange={e=>{
+              setFromDate(isoToDMY(e.target.value));
+              setTodayOnly(false);
+              setPage(1);
+            }}
+            title="From calendar"
+            style={{ width:46,padding:"9px 8px",borderRadius:8,fontSize:13,background:TH.card,border:`1px solid ${TH.border}`,color:TH.text,outline:"none",cursor:"pointer" }}
+          />
+        </div>
+        <div style={{ display:"grid",gridTemplateColumns:"1fr 46px",gap:8 }}>
+          <Input
+            value={toDate}
+            onChange={e=>{
+              setToDate(formatDateDMY(e.target.value));
+              setTodayOnly(false);
+              setPage(1);
+            }}
+            placeholder="dd/mm/yy"
+            pattern="\d{2}/\d{2}/\d{2}"
+            style={{ width:130 }}
+            title="To date (dd/mm/yy)"
+          />
+          <input
+            type="date"
+            value={toDateIso}
+            min={fromDateIso||undefined}
+            onChange={e=>{
+              setToDate(isoToDMY(e.target.value));
+              setTodayOnly(false);
+              setPage(1);
+            }}
+            title="To calendar"
+            style={{ width:46,padding:"9px 8px",borderRadius:8,fontSize:13,background:TH.card,border:`1px solid ${TH.border}`,color:TH.text,outline:"none",cursor:"pointer" }}
+          />
+        </div>
+        <Btn v={todayOnly?"primary":"ghost"} sz="sm" onClick={()=>{
+          setTodayOnly(v => {
+            const next = !v;
+            if (next) {
+              setFromDate("");
+              setToDate("");
+            }
+            return next;
+          });
+          setPage(1);
+        }}>{todayOnly?"Today Only: ON":"Today Only"}</Btn>
+        {(fromDate || toDate) && (
+          <Btn v="ghost" sz="sm" onClick={()=>{
+            setFromDate("");
+            setToDate("");
+            setPage(1);
+          }}>
+            Clear Dates
+          </Btn>
+        )}
+        <Btn
+          v={unknownDeniedOnly?"danger":"ghost"}
+          sz="sm"
+          onClick={()=>{
+            setUnknownDeniedOnly(v => {
+              const next = !v;
+              if (next) setFilter("denied");
+              return next;
+            });
+            setPage(1);
+          }}
+        >
           {unknownDeniedOnly ? `Unknown Denied: ON (${fNum(stats?.unknownDenied||0)})` : `Unknown Denied (${fNum(stats?.unknownDenied||0)})`}
         </Btn>
         {live.length>0&&<div style={{ display:"flex",gap:5,alignItems:"center" }}><div style={{ width:7,height:7,borderRadius:"50%",background:TH.green }} className="pulse-dot"/><span style={{ fontSize:12,color:TH.green,fontWeight:600 }}>Live</span></div>}
       </div>
 
+      <Card style={{ marginBottom:12, border:`1px solid ${TH.border}` }}>
+        <div style={{ display:"flex",justifyContent:"space-between",gap:12,flexWrap:"wrap",alignItems:"center",marginBottom:10 }}>
+          <div>
+            <div style={{ fontSize:13,fontWeight:800,color:TH.text }}>AI Insights</div>
+            <div style={{ fontSize:12,color:TH.muted,marginTop:2 }}>{ai.summary}</div>
+          </div>
+          <Badge
+            color={ai.riskLevel === "high" ? "red" : ai.riskLevel === "medium" ? "amber" : "green"}
+            sm
+          >
+            {ai.riskLevel === "high" ? "Risk: High" : ai.riskLevel === "medium" ? "Risk: Medium" : "Risk: Low"}
+          </Badge>
+        </div>
+        <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(165px,1fr))",gap:8,marginBottom:10 }}>
+          <div style={{ border:`1px solid ${TH.border}`,borderRadius:10,padding:"10px 11px",background:TH.surface }}>
+            <div style={{ fontSize:11,color:TH.muted }}>Denied Rate</div>
+            <div style={{ fontSize:18,fontWeight:800,color:ai.deniedRate>=35?TH.red:ai.deniedRate>=20?TH.amber:TH.green }}>{ai.deniedRate.toFixed(1)}%</div>
+            <div style={{ fontSize:11,color:TH.muted }}>{fNum(ai.denied)} denied / {fNum(ai.total)} events</div>
+          </div>
+          <div style={{ border:`1px solid ${TH.border}`,borderRadius:10,padding:"10px 11px",background:TH.surface }}>
+            <div style={{ fontSize:11,color:TH.muted }}>Unknown Denied</div>
+            <div style={{ fontSize:18,fontWeight:800,color:ai.unknownDenied>0?TH.red:TH.green }}>{fNum(ai.unknownDenied)}</div>
+            <div style={{ fontSize:11,color:TH.muted }}>{fNum(ai.recentUnknownDenied)} in last 15 min</div>
+          </div>
+          <div style={{ border:`1px solid ${TH.border}`,borderRadius:10,padding:"10px 11px",background:TH.surface }}>
+            <div style={{ fontSize:11,color:TH.muted }}>Hot Zone</div>
+            <div style={{ fontSize:15,fontWeight:800,color:TH.text }}>{ai.topDeniedZone?.[0] || "—"}</div>
+            <div style={{ fontSize:11,color:TH.muted }}>{fNum(ai.topDeniedZone?.[1] || 0)} denied events</div>
+          </div>
+          <div style={{ border:`1px solid ${TH.border}`,borderRadius:10,padding:"10px 11px",background:TH.surface }}>
+            <div style={{ fontSize:11,color:TH.muted }}>Repeated Identity</div>
+            <div style={{ fontSize:15,fontWeight:800,color:TH.text }}>{ai.topDeniedIdentity?.[0] || "—"}</div>
+            <div style={{ fontSize:11,color:TH.muted }}>{fNum(ai.topDeniedIdentity?.[1] || 0)} denied attempts</div>
+          </div>
+        </div>
+        <div style={{ display:"flex",gap:8,flexWrap:"wrap",alignItems:"center" }}>
+          <Btn
+            v="ghost"
+            sz="xs"
+            onClick={()=>{
+              setUnknownDeniedOnly(true);
+              setFilter("denied");
+              setPage(1);
+            }}
+          >
+            ⚡ Focus Unknown Denied
+          </Btn>
+          <Btn
+            v="ghost"
+            sz="xs"
+            disabled={!ai.topDeniedZone?.[0]}
+            onClick={()=>{
+              setSearch(ai.topDeniedZone?.[0] || "");
+              setPage(1);
+            }}
+          >
+            🎯 Search Hot Zone
+          </Btn>
+          <Btn
+            v="ghost"
+            sz="xs"
+            disabled={!ai.topDeniedIdentity?.[0]}
+            onClick={()=>{
+              setSearch(ai.topDeniedIdentity?.[0] || "");
+              setFilter("denied");
+              setPage(1);
+            }}
+          >
+            👤 Track Repeated Denials
+          </Btn>
+          <Btn
+            v="ghost"
+            sz="xs"
+            onClick={()=>{
+              setSearch("");
+              setFilter("all");
+              setTodayOnly(false);
+              setUnknownDeniedOnly(false);
+              setFromDate("");
+              setToDate("");
+              setPage(1);
+            }}
+          >
+            Reset Smart Filters
+          </Btn>
+        </div>
+      </Card>
+
       <Card pad={0} style={{ overflow:"hidden" }}>
-        <Table loading={loading} headers={["Time","Photo","Employee","Pass No.","Card Id","Designation","Division","Zone","Auth","Result","Conf.","Resp.","Temp"]} onRow={r=>setSel(r.l)}
-          rows={merged.map(l=>({ key:l._id||l.id,l, cells:[
-            <span style={{ fontSize:11,fontFamily:TH.mono,color:TH.muted }}>{fT(l.timestamp||l.ts)}</span>,
+        <Table loading={loading} headers={["Scan Time","Scan Photo","Employee","Pass No.","Card Id","Designation","Division","Zone","Auth","Result"]} onRow={r=>setSel(r.l)}
+          rows={rowsForTable.map(l=>({ key:l._id||l.id,l, cells:[
+            <span style={{ fontSize:11,fontFamily:TH.mono,color:TH.muted }}>{fDTS(logEventTime(l))}</span>,
             logPhoto(l)
-              ? <img src={logPhoto(l)} alt={l.employeeName||l.name||"photo"} style={{ width:34,height:34,borderRadius:8,objectFit:"cover",border:`1px solid ${TH.border}` }}/>
-              : <Avatar name={l.employeeName||l.name||"?"} size={30} color={(l.accessGranted??l.granted)?TH.green:TH.red}/>,
+              ? <img src={logPhoto(l)} alt={l.employeeName||l.name||"photo"} style={{ width:56,height:56,borderRadius:8,objectFit:"cover",border:`1px solid ${TH.border}` }}/>
+              : <span title="No face capture on this log row (device did not send an image, or sync did not merge it). Not your enrollment photo.">
+                  <Avatar name={l.employeeName||l.name||"?"} size={56} color={TH.muted} />
+                </span>,
             <div style={{ display:"flex",gap:9,alignItems:"center" }}>
-              <Avatar name={l.employeeName||l.name||"?"} size={28} color={(l.accessGranted??l.granted)?TH.green:TH.red}/>
+              <Avatar name={l.employeeName||l.name||"?"} size={44} color={(l.accessGranted??l.granted)?TH.green:TH.red} img={enrolledPhoto(l) || logEnrollmentPhoto(l) || undefined} />
               <div><div style={{ fontWeight:600,fontSize:13 }}>{l.employeeName||l.name||"—"}</div><div style={{ fontSize:10,color:TH.muted }}>{l.department||l.dept||"—"}</div></div>
             </div>,
             <span style={{ fontSize:11,fontFamily:TH.mono }}>{l.employeeId||"—"}</span>,
@@ -2840,9 +3975,6 @@ function LogsPage({ onNav }) {
             <span style={{ fontSize:12 }}>📍 {l.zone||"—"}</span>,
             <Badge color="blue" sm>{l.authMode||"—"}</Badge>,
             (l.accessGranted??l.granted)?<Badge color="green" sm>✓</Badge>:<Badge color="red" sm>✗</Badge>,
-            <span style={{ fontSize:12,fontWeight:600,fontFamily:TH.mono,color:!l.confidence?"inherit":l.confidence>=82?TH.green:l.confidence>=60?TH.amber:TH.red }}>{l.confidence?`${l.confidence}%`:"—"}</span>,
-            <span style={{ fontSize:12,fontWeight:600,fontFamily:TH.mono,color:!(l.processingMs||l.responseMs)?"inherit":(l.processingMs||l.responseMs)<220?TH.green:(l.processingMs||l.responseMs)<380?TH.amber:TH.red }}>{l.processingMs||l.responseMs?`${l.processingMs||l.responseMs}ms`:"—"}</span>,
-            <span style={{ fontSize:12 }}>{l.temperature?`${l.temperature}°C`:"—"}</span>,
           ]}))}/>
         <Pagination page={page} total={data?.total||0} per={PER} onChange={setPage}/>
       </Card>
@@ -2858,22 +3990,22 @@ function LogsPage({ onNav }) {
         <div style={{ display:"flex",gap:14,marginBottom:16,paddingBottom:16,borderBottom:`1px solid ${TH.border}` }}>
           <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:8 }}>
             <div style={{ textAlign:"center" }}>
-              <img src={logPhoto(sel) || enrolledPhoto(sel) || `data:image/svg+xml;utf8,${encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><rect width='100%' height='100%' fill='#1f2d4a'/><text x='90' y='95' text-anchor='middle' fill='#dbe9ff' font-size='14' font-family='Arial'>No Live Scan</text></svg>")}`} alt="live scan" style={{ width:180,height:180,borderRadius:12,objectFit:"cover",border:`1px solid ${TH.border}` }}/>
-              <div style={{ marginTop:4,fontSize:10,color:TH.muted }}>Live Scan</div>
+              <img src={logPhoto(sel) || `data:image/svg+xml;utf8,${encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><rect width='100%' height='100%' fill='#1f2d4a'/><text x='90' y='95' text-anchor='middle' fill='#dbe9ff' font-size='14' font-family='Arial'>No Live Scan</text></svg>")}`} alt="live scan" style={{ width:180,height:180,borderRadius:12,objectFit:"cover",border:`1px solid ${TH.border}` }}/>
+              <div style={{ marginTop:4,fontSize:10,color:TH.muted }}>Live Scan (scanner time)</div>
             </div>
             <div style={{ textAlign:"center" }}>
-              <img src={enrolledPhoto(sel) || logPhoto(sel) || `data:image/svg+xml;utf8,${encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><rect width='100%' height='100%' fill='#1f2d4a'/><text x='90' y='95' text-anchor='middle' fill='#dbe9ff' font-size='14' font-family='Arial'>No Enrollment Photo</text></svg>")}`} alt="enrolled" style={{ width:180,height:180,borderRadius:12,objectFit:"cover",border:`1px solid ${TH.border}` }}/>
+              <img src={enrolledPhoto(sel) || logEnrollmentPhoto(sel) || logPhoto(sel) || `data:image/svg+xml;utf8,${encodeURIComponent("<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><rect width='100%' height='100%' fill='#1f2d4a'/><text x='90' y='95' text-anchor='middle' fill='#dbe9ff' font-size='14' font-family='Arial'>No Enrollment Photo</text></svg>")}`} alt="enrolled" style={{ width:180,height:180,borderRadius:12,objectFit:"cover",border:`1px solid ${TH.border}` }}/>
               <div style={{ marginTop:4,fontSize:10,color:TH.muted }}>Enrollment</div>
             </div>
           </div>
           <div>
             <div style={{ fontSize:18,fontWeight:800,color:TH.text,marginBottom:8 }}>{sel.employeeName||sel.name||"Unknown"}</div>
             {(sel.accessGranted??sel.granted)?<Badge color="green">✓ Access Granted</Badge>:<Badge color="red">✗ Access Denied</Badge>}
-            <div style={{ fontSize:12,color:TH.muted,marginTop:6,fontFamily:TH.mono }}>{fDT(sel.timestamp||sel.ts)}</div>
+            <div style={{ fontSize:12,color:TH.muted,marginTop:6,fontFamily:TH.mono }}>{fDT(logEventTime(sel))}</div>
           </div>
         </div>
         <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:9 }}>
-          {[["Pass Number",sel.employeeId],["Card Id (CSN)",sel.cardId],["Employee Name",sel.employeeName||sel.name],["Designation",sel.designation],["Department",sel.department||sel.dept],["Division",sel.division],["Access Level",sel.accessLevel],["Cardholder Status",sel.cardholderStatus],["Shift Schedule",sel.shiftSchedule],["Pass Issue Date",sel.passIssueDate],["Pass Expiry Date",sel.passExpiryDate],["Line Manager",sel.lineManager],["Zone",sel.zone],["Device",sel.deviceName||sel.device],["Auth Mode",sel.authMode],["Direction",sel.direction],["Confidence",sel.confidence?`${sel.confidence}%`:"—"],["Response",sel.processingMs?`${sel.processingMs}ms`:"—"],["Temperature",sel.temperature?`${sel.temperature}°C`:"—"]].map(([k,v])=>(
+          {[["Pass Number",sel.employeeId],["Card Id (CSN)",sel.cardId],["Employee Name",sel.employeeName||sel.name],["Designation",sel.designation],["Department",sel.department||sel.dept],["Division",sel.division],["Access Level",sel.accessLevel],["Cardholder Status",sel.cardholderStatus],["Shift Schedule",sel.shiftSchedule],["Pass Issue Date",sel.passIssueDate],["Pass Expiry Date",sel.passExpiryDate],["Line Manager",sel.lineManager],["Zone",sel.zone],["Device",sel.deviceName||sel.device],["Auth Mode",sel.authMode],["Direction",sel.direction],["BioStar event",sel.bioStarEventCode!=null&&sel.bioStarEventCode!==""?`0x${(Number(sel.bioStarEventCode)>>>0).toString(16)}${sel.bioStarSubCode?` · sub 0x${(Number(sel.bioStarSubCode)>>>0).toString(16)}`:""}`:"—"],["Reader detail",sel.denialReason||"—"],["Confidence",(() => { const n = accessLogNumericMetric(sel.confidence ?? sel.matchScore ?? sel.score); return n != null ? `${Math.round(n)}%` : "—"; })()],["Response",(() => { const n = accessLogNumericMetric(sel.processingMs ?? sel.responseMs ?? sel.latencyMs); return n != null ? `${Math.round(n)}ms` : "—"; })()],["Temperature",(() => { const n = accessLogNumericMetric(sel.temperature); return n != null ? `${Number(n).toFixed(1)}°C` : "—"; })()]].map(([k,v])=>(
             <div key={k} style={{ padding:"9px 12px",background:TH.surface,borderRadius:9,border:`1px solid ${TH.border}` }}>
               <div style={{ fontSize:11,color:TH.muted,marginBottom:2 }}>{k}</div>
               <div style={{ fontSize:13,fontWeight:600,color:TH.text }}>{v||"—"}</div>
@@ -2920,19 +4052,136 @@ function LogsPage({ onNav }) {
   );
 }
 
+/** Dial codes shared by Employees + Visitors ({ value: "+971", label: "UAE (+971)" }). */
+const COUNTRY_DIAL_OPTIONS = [
+    { code:"+93", country:"Afghanistan" }, { code:"+355", country:"Albania" }, { code:"+213", country:"Algeria" }, { code:"+376", country:"Andorra" },
+    { code:"+244", country:"Angola" }, { code:"+1-268", country:"Antigua and Barbuda" }, { code:"+54", country:"Argentina" }, { code:"+374", country:"Armenia" },
+    { code:"+61", country:"Australia" }, { code:"+43", country:"Austria" }, { code:"+994", country:"Azerbaijan" }, { code:"+1-242", country:"Bahamas" },
+    { code:"+973", country:"Bahrain" }, { code:"+880", country:"Bangladesh" }, { code:"+1-246", country:"Barbados" }, { code:"+375", country:"Belarus" },
+    { code:"+32", country:"Belgium" }, { code:"+501", country:"Belize" }, { code:"+229", country:"Benin" }, { code:"+975", country:"Bhutan" },
+    { code:"+591", country:"Bolivia" }, { code:"+387", country:"Bosnia and Herzegovina" }, { code:"+267", country:"Botswana" }, { code:"+55", country:"Brazil" },
+    { code:"+673", country:"Brunei" }, { code:"+359", country:"Bulgaria" }, { code:"+226", country:"Burkina Faso" }, { code:"+257", country:"Burundi" },
+    { code:"+855", country:"Cambodia" }, { code:"+237", country:"Cameroon" }, { code:"+1", country:"Canada" }, { code:"+238", country:"Cape Verde" },
+    { code:"+236", country:"Central African Republic" }, { code:"+235", country:"Chad" }, { code:"+56", country:"Chile" }, { code:"+86", country:"China" },
+    { code:"+57", country:"Colombia" }, { code:"+269", country:"Comoros" }, { code:"+242", country:"Congo" }, { code:"+243", country:"DR Congo" },
+    { code:"+506", country:"Costa Rica" }, { code:"+385", country:"Croatia" }, { code:"+53", country:"Cuba" }, { code:"+357", country:"Cyprus" },
+    { code:"+420", country:"Czech Republic" }, { code:"+45", country:"Denmark" }, { code:"+253", country:"Djibouti" }, { code:"+1-767", country:"Dominica" },
+    { code:"+1-809", country:"Dominican Republic" }, { code:"+593", country:"Ecuador" }, { code:"+20", country:"Egypt" }, { code:"+503", country:"El Salvador" },
+    { code:"+240", country:"Equatorial Guinea" }, { code:"+291", country:"Eritrea" }, { code:"+372", country:"Estonia" }, { code:"+251", country:"Ethiopia" },
+    { code:"+679", country:"Fiji" }, { code:"+358", country:"Finland" }, { code:"+33", country:"France" }, { code:"+241", country:"Gabon" },
+    { code:"+220", country:"Gambia" }, { code:"+995", country:"Georgia" }, { code:"+49", country:"Germany" }, { code:"+233", country:"Ghana" },
+    { code:"+30", country:"Greece" }, { code:"+1-473", country:"Grenada" }, { code:"+502", country:"Guatemala" }, { code:"+224", country:"Guinea" },
+    { code:"+245", country:"Guinea-Bissau" }, { code:"+592", country:"Guyana" }, { code:"+509", country:"Haiti" }, { code:"+504", country:"Honduras" },
+    { code:"+36", country:"Hungary" }, { code:"+354", country:"Iceland" }, { code:"+91", country:"India" }, { code:"+62", country:"Indonesia" },
+    { code:"+98", country:"Iran" }, { code:"+964", country:"Iraq" }, { code:"+353", country:"Ireland" }, { code:"+972", country:"Israel" },
+    { code:"+39", country:"Italy" }, { code:"+225", country:"Ivory Coast" }, { code:"+1-876", country:"Jamaica" }, { code:"+81", country:"Japan" },
+    { code:"+962", country:"Jordan" }, { code:"+7", country:"Kazakhstan" }, { code:"+254", country:"Kenya" }, { code:"+686", country:"Kiribati" },
+    { code:"+965", country:"Kuwait" }, { code:"+996", country:"Kyrgyzstan" }, { code:"+856", country:"Laos" }, { code:"+371", country:"Latvia" },
+    { code:"+961", country:"Lebanon" }, { code:"+266", country:"Lesotho" }, { code:"+231", country:"Liberia" }, { code:"+218", country:"Libya" },
+    { code:"+423", country:"Liechtenstein" }, { code:"+370", country:"Lithuania" }, { code:"+352", country:"Luxembourg" }, { code:"+261", country:"Madagascar" },
+    { code:"+265", country:"Malawi" }, { code:"+60", country:"Malaysia" }, { code:"+960", country:"Maldives" }, { code:"+223", country:"Mali" },
+    { code:"+356", country:"Malta" }, { code:"+692", country:"Marshall Islands" }, { code:"+222", country:"Mauritania" }, { code:"+230", country:"Mauritius" },
+    { code:"+52", country:"Mexico" }, { code:"+691", country:"Micronesia" }, { code:"+373", country:"Moldova" }, { code:"+377", country:"Monaco" },
+    { code:"+976", country:"Mongolia" }, { code:"+382", country:"Montenegro" }, { code:"+212", country:"Morocco" }, { code:"+258", country:"Mozambique" },
+    { code:"+95", country:"Myanmar" }, { code:"+264", country:"Namibia" }, { code:"+674", country:"Nauru" }, { code:"+977", country:"Nepal" },
+    { code:"+31", country:"Netherlands" }, { code:"+64", country:"New Zealand" }, { code:"+505", country:"Nicaragua" }, { code:"+227", country:"Niger" },
+    { code:"+234", country:"Nigeria" }, { code:"+850", country:"North Korea" }, { code:"+389", country:"North Macedonia" }, { code:"+47", country:"Norway" },
+    { code:"+968", country:"Oman" }, { code:"+92", country:"Pakistan" }, { code:"+680", country:"Palau" }, { code:"+970", country:"Palestine" },
+    { code:"+507", country:"Panama" }, { code:"+675", country:"Papua New Guinea" }, { code:"+595", country:"Paraguay" }, { code:"+51", country:"Peru" },
+    { code:"+63", country:"Philippines" }, { code:"+48", country:"Poland" }, { code:"+351", country:"Portugal" }, { code:"+974", country:"Qatar" },
+    { code:"+40", country:"Romania" }, { code:"+7", country:"Russia" }, { code:"+250", country:"Rwanda" }, { code:"+1-869", country:"Saint Kitts and Nevis" },
+    { code:"+1-758", country:"Saint Lucia" }, { code:"+1-784", country:"Saint Vincent and the Grenadines" }, { code:"+685", country:"Samoa" }, { code:"+378", country:"San Marino" },
+    { code:"+239", country:"Sao Tome and Principe" }, { code:"+966", country:"Saudi Arabia" }, { code:"+221", country:"Senegal" }, { code:"+381", country:"Serbia" },
+    { code:"+248", country:"Seychelles" }, { code:"+232", country:"Sierra Leone" }, { code:"+65", country:"Singapore" }, { code:"+421", country:"Slovakia" },
+    { code:"+386", country:"Slovenia" }, { code:"+677", country:"Solomon Islands" }, { code:"+252", country:"Somalia" }, { code:"+27", country:"South Africa" },
+    { code:"+82", country:"South Korea" }, { code:"+211", country:"South Sudan" }, { code:"+34", country:"Spain" }, { code:"+94", country:"Sri Lanka" },
+    { code:"+249", country:"Sudan" }, { code:"+597", country:"Suriname" }, { code:"+268", country:"Eswatini" }, { code:"+46", country:"Sweden" },
+    { code:"+41", country:"Switzerland" }, { code:"+963", country:"Syria" }, { code:"+886", country:"Taiwan" }, { code:"+992", country:"Tajikistan" },
+    { code:"+255", country:"Tanzania" }, { code:"+66", country:"Thailand" }, { code:"+228", country:"Togo" }, { code:"+676", country:"Tonga" },
+    { code:"+1-868", country:"Trinidad and Tobago" }, { code:"+216", country:"Tunisia" }, { code:"+90", country:"Turkey" }, { code:"+993", country:"Turkmenistan" },
+    { code:"+688", country:"Tuvalu" }, { code:"+256", country:"Uganda" }, { code:"+380", country:"Ukraine" }, { code:"+971", country:"UAE" },
+    { code:"+44", country:"United Kingdom" }, { code:"+1", country:"United States" }, { code:"+598", country:"Uruguay" }, { code:"+998", country:"Uzbekistan" },
+    { code:"+678", country:"Vanuatu" }, { code:"+58", country:"Venezuela" }, { code:"+84", country:"Vietnam" }, { code:"+967", country:"Yemen" },
+    { code:"+260", country:"Zambia" }, { code:"+263", country:"Zimbabwe" }
+  ].map((x) => ({ value: x.code, label: `${x.country} (${x.code})` }));
+
+/** UAE national digits only (9 chars, paste-friendly: +971-50-186-9287, 050…, spaces). */
+function extractUaeNationalDigits(value = "") {
+  let d = String(value ?? "")
+    .replace(/[\u200E\u200F\u202A-\u202E\uFEFF]/g, "")
+    .replace(/\D/g, "");
+  if (d.startsWith("00")) d = d.slice(2);
+  while (d.startsWith("971") && d.length > 9) d = d.slice(3);
+  if (d.startsWith("0")) d = d.slice(1);
+  return d.slice(0, 9);
+}
+
+/** Canonical UAE mobile display: 5X-XXX-XXXX (e.g. 50-186-9287), same digits as +971-50-186-9287. */
+function formatUaeMobile(value = "") {
+  const digits = extractUaeNationalDigits(value);
+  if (!digits) return "";
+  const normalized = digits.startsWith("5") ? digits.slice(0, 9) : `5${digits.slice(0, 8)}`;
+  if (normalized.length <= 2) return normalized;
+  if (normalized.length <= 5) return `${normalized.slice(0, 2)}-${normalized.slice(2)}`;
+  return `${normalized.slice(0, 2)}-${normalized.slice(2, 5)}-${normalized.slice(5, 9)}`;
+}
+
+function isUaeMobileNationalValid(value = "") {
+  return /^5\d{8}$/.test(extractUaeNationalDigits(value));
+}
+
 /* ═══════════════════════════════════════════════════════════════════════
    EMPLOYEES
 ═══════════════════════════════════════════════════════════════════════ */
-function EmployeesPage({ onNav }) {
+function EmployeesPage({ onNav, onEnroll }) {
   const { show } = useToast();
+
+  const EMPLOYEE_TAG_OPTIONS = [
+    "Al Wasl POD Access",
+    "Al wasl 3 General Access",
+    "Sustainability SS05 General Access"
+  ];
+  const formatDateDMY = (value = "") => {
+    const digits = String(value).replace(/\D/g, "").slice(0, 8);
+    if (digits.length <= 2) return digits;
+    if (digits.length <= 4) return `${digits.slice(0, 2)}/${digits.slice(2)}`;
+    return `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(-2)}`;
+  };
+  const isoToDMY = (iso = "") => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(iso))) return "";
+    const [y, m, d] = iso.split("-");
+    return `${d}/${m}/${y.slice(-2)}`;
+  };
+  const dmyToISO = (dmy = "") => {
+    const m = String(dmy).trim().match(/^(\d{2})\/(\d{2})\/(\d{2}|\d{4})$/);
+    if (!m) return "";
+    const dd = Number(m[1]);
+    const mm = Number(m[2]);
+    const yyyy = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
+    if (!Number.isFinite(dd) || !Number.isFinite(mm) || !Number.isFinite(yyyy)) return "";
+    if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return "";
+    return `${String(yyyy).padStart(4, "0")}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+  };
+  const normalizePhone = (value = "") => {
+    const digits = String(value).replace(/\D/g, "").slice(0, 12);
+    if (digits.length <= 3) return digits;
+    if (digits.length <= 7) return `${digits.slice(0, 3)}-${digits.slice(3)}`;
+    return `${digits.slice(0, 3)}-${digits.slice(3, 7)}-${digits.slice(7)}`;
+  };
+  const emailOk = (value = "") => /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/.test(String(value).trim());
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
   const [page,   setPage]   = useState(1);
   const [sel,    setSel]    = useState(null);
   const [add,    setAdd]    = useState(false);
+  const [editingId, setEditingId] = useState(null);
   const [del,    setDel]    = useState(null);
+  const [sus,    setSus]    = useState(null);
+  const [rst,    setRst]    = useState(null);
+  const [syncFaceBusy, setSyncFaceBusy] = useState(false);
   const [form,   setForm]   = useState({
     employeeId:"",
+    employeeTag:"Al Wasl POD Access",
     cardId:"",
     name:"",
     designation:"",
@@ -2944,12 +4193,37 @@ function EmployeesPage({ onNav }) {
     passIssueDate:"",
     passExpiryDate:"",
     email:"",
+    countryCode:"+971",
     phone:"",
     lineManager:"",
+    lineManagerEmail:"",
     authMode:"Face Only"
   });
+  const [touched, setTouched] = useState({});
+  const [attemptedAdd, setAttemptedAdd] = useState(false);
   const scanStateRef = useRef({ value: "", firstTs: 0, lastTs: 0, timer: null });
   const PER = 15;
+  const baseEmployeeForm = useCallback(() => ({
+    employeeId:"",
+    employeeTag:"Al Wasl POD Access",
+    cardId:"",
+    name:"",
+    designation:"",
+    department:"",
+    division:"",
+    accessLevel:"L1 General",
+    cardholderStatus:"Active",
+    shiftSchedule:"",
+    passIssueDate:"",
+    passExpiryDate:"",
+    email:"",
+    countryCode:"+971",
+    phone:"",
+    lineManager:"",
+    lineManagerEmail:"",
+    authMode:"Face Only"
+  }), []);
+  const markTouched = (k) => setTouched((p) => ({ ...p, [k]: true }));
 
   const pp = { page, limit:PER, ...(filter!=="all"&&{status:filter}), ...(search&&{search}) };
   const { data, loading, reload } = useFetch(()=>api.employees(pp),[page,filter,search],{employees:[],total:0});
@@ -2996,36 +4270,209 @@ function EmployeesPage({ onNav }) {
     const keyNm = String(e?.name || "").trim().toLowerCase();
     return presenceByEmp.get(keyId) || presenceByEmp.get(keyNm) || { state:"out", ts:null };
   }, [presenceByEmp]);
+  const employeePhoto = (e) => e?.photo || e?.photoUrl || e?.image || e?.imageUrl || e?.facePhoto || e?.faceImage || e?.snapshot || e?.snapshotUrl || null;
+  const toDate = (v) => {
+    const m = String(v || "").trim().match(/^(\d{2})\/(\d{2})\/(\d{2}|\d{4})$/);
+    if (!m) return null;
+    const yyyy = m[3].length === 2 ? `20${m[3]}` : m[3];
+    return new Date(`${yyyy}-${m[2]}-${m[1]}T00:00:00`);
+  };
+  const fieldErrors = useMemo(() => {
+    const err = {};
+    const req = [
+      ["employeeId", "Pass Number is required"],
+      ["employeeTag", "Employee Tag is required"],
+      ["cardId", "Card Id is required"],
+      ["name", "Employee Name is required"],
+      ["designation", "Designation is required"],
+      ["department", "Department is required"],
+      ["division", "Division is required"],
+      ["accessLevel", "Sipass Access Profile is required"],
+      ["cardholderStatus", "Cardholder Status is required"],
+      ["shiftSchedule", "Shift Schedule is required"],
+      ["email", "Email Address is required"],
+      ["countryCode", "Country code is required"],
+      ["phone", "Phone Number is required"],
+      ["lineManager", "Line Manager is required"],
+      ["lineManagerEmail", "Line Manager Email Address is required"]
+    ];
+    for (const [k, msg] of req) {
+      if (!String(form[k] || "").trim()) err[k] = msg;
+    }
+    if (!/^\d{2}\/\d{2}\/(\d{2}|\d{4})$/.test(String(form.passIssueDate || "").trim()) || !dmyToISO(form.passIssueDate)) {
+      err.passIssueDate = "Use format dd/mm/yy";
+    }
+    if (!/^\d{2}\/\d{2}\/(\d{2}|\d{4})$/.test(String(form.passExpiryDate || "").trim()) || !dmyToISO(form.passExpiryDate)) {
+      err.passExpiryDate = "Use format dd/mm/yy";
+    }
+    if (!err.email && !emailOk(form.email)) err.email = "Enter a valid email address";
+    if (!err.lineManagerEmail && !emailOk(form.lineManagerEmail)) err.lineManagerEmail = "Enter a valid email address";
+    const issueDate = toDate(form.passIssueDate);
+    const expiryDate = toDate(form.passExpiryDate);
+    if (!err.passIssueDate && !err.passExpiryDate && issueDate && expiryDate && expiryDate <= issueDate) {
+      err.passExpiryDate = "Must be later than Pass Issue Date";
+    }
+    return err;
+  }, [form]);
+  const hasFormErrors = Object.keys(fieldErrors).length > 0;
+  const showFieldError = (k) => (attemptedAdd || touched[k]) ? fieldErrors[k] : "";
+
+  const openCreate = useCallback(() => {
+    setEditingId(null);
+    setForm(baseEmployeeForm());
+    setTouched({});
+    setAttemptedAdd(false);
+    setAdd(true);
+  }, [baseEmployeeForm]);
+
+  const openEdit = useCallback((e) => {
+    const rawPhone = String(e?.phone || "").trim();
+    const m = rawPhone.match(/^(\+\d[\d-]*)(?:\s+(.+))?$/);
+    const cc = m?.[1] || "+971";
+    const localPhone = m?.[2] ? normalizePhone(m[2]) : normalizePhone(rawPhone.replace(/^\+\d[\d-]*/, "").trim());
+    setEditingId(String(e?._id || ""));
+    setForm({
+      employeeId: e?.employeeId || "",
+      employeeTag: e?.employeeTag || "Al Wasl POD Access",
+      cardId: e?.cardId || e?.cardNo || "",
+      name: e?.name || "",
+      designation: e?.designation || "",
+      department: e?.department || e?.dept || "",
+      division: e?.division || "",
+      accessLevel: e?.accessLevel || "L1 General",
+      cardholderStatus: e?.cardholderStatus || "Active",
+      shiftSchedule: e?.shiftSchedule || "",
+      passIssueDate: e?.passIssueDate || "",
+      passExpiryDate: e?.passExpiryDate || "",
+      email: e?.email || "",
+      countryCode: cc,
+      phone: localPhone,
+      lineManager: e?.lineManager || "",
+      lineManagerEmail: e?.lineManagerEmail || "",
+      authMode: e?.authMode || "Face Only"
+    });
+    setTouched({});
+    setAttemptedAdd(false);
+    setAdd(true);
+  }, []);
 
   const doAdd = async () => {
+    setAttemptedAdd(true);
+    if (hasFormErrors) {
+      show("All fields are mandatory. Please complete every field before creating employee.", "warning");
+      return;
+    }
     try {
-      await api.empCreate(form);
-      show("Employee created","success");
+      const codeMatch = String(form.countryCode || "").match(/\+\d[\d-]*/);
+      const normalizedCode = codeMatch ? codeMatch[0] : String(form.countryCode || "").trim();
+      const phoneCombined = [normalizedCode || "+971", form.phone].filter(Boolean).join(" ").trim();
+      if (editingId) {
+        await api.empUpdate(editingId, { ...form, phone: phoneCombined });
+        show("Employee updated","success");
+      } else {
+        await api.empCreate({ ...form, phone: phoneCombined });
+        show("Employee created","success");
+      }
       setAdd(false);
       reload();
-      setForm({
-        employeeId:"",
-        cardId:"",
-        name:"",
-        designation:"",
-        department:"",
-        division:"",
-        accessLevel:"L1 General",
-        cardholderStatus:"Active",
-        shiftSchedule:"",
-        passIssueDate:"",
-        passExpiryDate:"",
-        email:"",
-        phone:"",
-        lineManager:"",
-        authMode:"Face Only"
-      });
+      setEditingId(null);
+      setForm(baseEmployeeForm());
+      setTouched({});
+      setAttemptedAdd(false);
     }
     catch(e){ show(e.message,"error"); }
   };
+
+  /** API `deviceRevoke` after delete or suspend — readers must get User.Delete via sidecar. */
+  const toastDeviceRevoke = (dr, { doneLabel, skippedIntro } = {}) => {
+    if (!dr) return;
+    if (dr.skipped) {
+      const hint =
+        dr.reason === "no_sidecar"
+          ? " API has no GSDK_SIDECAR_URL — readers were not updated."
+          : dr.reason === "no_gateway"
+            ? " Set GSDK_GATEWAY (gateway rpc_server :4100) — readers were not updated."
+            : "";
+      show(`${skippedIntro || doneLabel}.${hint}`, dr.reason === "disabled" ? "success" : "warning");
+      return;
+    }
+    if (dr.attempted && Array.isArray(dr.results)) {
+      const failed = dr.results.filter((x) => !x.ok);
+      if (failed.length) {
+        show(
+          `${doneLabel}, but reader revoke failed (${failed.map((f) => f.error || "?").join("; ")}). Check gateway TLS and My Devices sync.`,
+          "warning"
+        );
+      } else {
+        show(`${doneLabel} — access removed on reader(s).`, "success");
+      }
+    }
+  };
+
   const doDel = async id => {
-    try { await api.empDelete(id); show("Deleted","success"); setDel(null); setSel(null); reload(); }
-    catch(e){ show(e.message,"error"); }
+    try {
+      const r = await api.empDelete(id);
+      const dr = r?.deviceRevoke;
+      if (dr) toastDeviceRevoke(dr, { doneLabel: "Removed from database", skippedIntro: "Removed from database" });
+      else show("Deleted", "success");
+      setDel(null);
+      setSel(null);
+      reload();
+    } catch (e) {
+      show(e.message, "error");
+    }
+  };
+
+  const empIsSuspended = (e) =>
+    String(e?.status || "").toLowerCase() === "suspended" ||
+    String(e?.cardholderStatus || "").toLowerCase() === "suspended";
+
+  const doSuspend = async id => {
+    try {
+      const r = await api.empUpdate(id, { status: "suspended", cardholderStatus: "Suspended" });
+      if (r?.deviceRevoke != null) toastDeviceRevoke(r.deviceRevoke, { doneLabel: "Suspended", skippedIntro: "Suspended" });
+      else show("Saved.", "success");
+      setSus(null);
+      setSel(null);
+      reload();
+    } catch (e) {
+      show(e.message, "error");
+    }
+  };
+
+  const doRestore = async id => {
+    try {
+      await api.empUpdate(id, { status: "active", cardholderStatus: "Active" });
+      show("Restored to active. Re-sync or re-enroll face on readers if access is required.", "success");
+      setRst(null);
+      setSel(null);
+      reload();
+    } catch (e) {
+      show(e.message, "error");
+    }
+  };
+
+  const doSyncFaceReaders = async () => {
+    if (!sel?._id || syncFaceBusy) return;
+    setSyncFaceBusy(true);
+    try {
+      const r = await api.empSyncFace(sel._id);
+      const dp = r?.devicePush;
+      const okN = dp?.results?.filter?.((x) => x.ok)?.length ?? 0;
+      const tot = dp?.results?.length ?? 0;
+      if (okN > 0) {
+        show(`Face template synced to ${okN}/${tot || okN} reader(s). Test access at the terminal.`, "success");
+      } else if (dp?.note) {
+        show(dp.note, "warning");
+      } else {
+        const err = dp?.results?.find?.((x) => !x.ok)?.error;
+        show(err || "No reader accepted the template — verify GSDK_GATEWAY, sidecar, and device Sync.", "warning");
+      }
+    } catch (e) {
+      show(e.message || "Sync failed", "error");
+    } finally {
+      setSyncFaceBusy(false);
+    }
   };
 
   useEffect(() => {
@@ -3092,48 +4539,107 @@ function EmployeesPage({ onNav }) {
       }
     };
   }, [add]);
+  useEffect(() => {
+    if (add) return;
+    setTouched({});
+    setAttemptedAdd(false);
+  }, [add]);
 
   return (
     <div>
       <PageHeader title="Employees" sub={`${fNum(data?.total||0)} registered`}
-        action={<Btn onClick={()=>setAdd(true)} icon="+">Add Employee</Btn>}/>
+        action={<Btn onClick={openCreate} icon="+">Add Employee</Btn>}/>
       <div style={{ display:"flex",gap:10,marginBottom:16,flexWrap:"wrap",alignItems:"center" }}>
         <SearchBar value={search} onChange={e=>{setSearch(e.target.value);setPage(1);}} placeholder="Name, pass no, card id, department, division…" style={{ flex:"1 1 200px" }}/>
-        <Sel value={filter} onChange={e=>{setFilter(e.target.value);setPage(1);}} style={{ width:170 }}
-          options={[{value:"all",label:"All"},{value:"active",label:"Active"},{value:"enrolled",label:"Enrolled"},{value:"pending",label:"Not Enrolled"},{value:"suspended",label:"Suspended"}]}/>
+        <div style={{ display:"flex",border:`1px solid ${TH.border}`,borderRadius:9,overflow:"hidden" }}>
+          {[["all","All"],["active","Active"],["enrolled","Enrolled"],["pending","Not Enrolled"],["suspended","Suspended"]].map(([v,l])=>(
+            <button
+              key={v}
+              onClick={()=>{setFilter(v);setPage(1);}}
+              style={{
+                padding:"7px 11px",
+                fontSize:12,
+                fontWeight:600,
+                background:filter===v?TH.blue:"transparent",
+                color:filter===v?"#fff":TH.muted,
+                border:"none",
+                cursor:"pointer",
+                whiteSpace:"nowrap"
+              }}
+            >
+              {l}
+            </button>
+          ))}
+        </div>
         <Btn v="ghost" sz="xs" onClick={reload}>⟳</Btn>
       </div>
 
       <Card pad={0} style={{ overflow:"hidden" }}>
-        <Table loading={loading} headers={["Employee","Designation","Department","Division","Card Status","Status","Presence","In Time","Out Time","Duration","Enrolled","Last Seen",""]} onRow={r=>setSel(r.e)}
+        <Table loading={loading} headers={["Employee","Designation","Department","Card","Status","Presence","Attendance","Enrolled","Last Seen","Actions"]} onRow={r=>setSel(r.e)}
           rows={emps.map(e=>({ key:e._id,e, cells:[
-            <div style={{ display:"flex",gap:9,alignItems:"center" }}>
-              <Avatar name={e.name} size={32} color={e.enrolled?TH.green:TH.blue}/>
-              <div><div style={{ fontWeight:600 }}>{e.name}</div><code style={{ fontSize:10,color:TH.muted }}>{e.employeeId||e._id}</code><div style={{ fontSize:10,color:TH.muted }}>{e.cardId?`Card: ${e.cardId}`:""}</div></div>
+            <div style={{ display:"flex",gap:10,alignItems:"center",minWidth:180 }}>
+              <Avatar name={e.name} size={44} color={e.enrolled?TH.green:TH.blue} img={employeePhoto(e)}/>
+              <div style={{ minWidth:0 }}>
+                <div style={{ fontWeight:700,color:TH.text,whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis",maxWidth:180 }}>{e.name}</div>
+                <code style={{ fontSize:10,color:TH.muted }}>{e.employeeId||e._id}</code>
+                <div style={{ fontSize:10,color:TH.muted }}>{e.cardId?`Card: ${e.cardId}`:"No card"}</div>
+              </div>
             </div>,
             e.designation||"—",
             e.department||"—",
-            e.division||"—",
-            <Badge color={String(e.cardholderStatus||"").toLowerCase()==="active"?"green":"gray"} sm>{e.cardholderStatus||"—"}</Badge>,
+            <div style={{ display:"flex",flexDirection:"column",gap:4,alignItems:"flex-start" }}>
+              <span style={{ fontSize:11,fontFamily:TH.mono }}>{e.cardId||"—"}</span>
+              <Badge color={String(e.cardholderStatus||"").toLowerCase()==="active"?"green":"gray"} sm>{e.cardholderStatus||"—"}</Badge>
+            </div>,
             stBadge(e.status||"active"),
             presenceOf(e).state==="in" ? <Badge color="green" sm>In</Badge> : <Badge color="gray" sm>Out</Badge>,
-            <span style={{ fontSize:11,color:TH.muted,fontFamily:TH.mono }}>{fT(presenceOf(e).inAt)}</span>,
-            <span style={{ fontSize:11,color:TH.muted,fontFamily:TH.mono }}>{fT(presenceOf(e).outAt)}</span>,
-            <span style={{ fontSize:11,color:TH.text,fontFamily:TH.mono }}>{presenceOf(e).state==="in" ? fDur(presenceOf(e).inAt) : (presenceOf(e).inAt && presenceOf(e).outAt ? fDur(presenceOf(e).inAt, presenceOf(e).outAt) : "—")}</span>,
+            <div style={{ display:"flex",flexDirection:"column",gap:2,minWidth:110 }}>
+              <span style={{ fontSize:10,color:TH.muted,fontFamily:TH.mono }}>In: {fT(presenceOf(e).inAt)}</span>
+              <span style={{ fontSize:10,color:TH.muted,fontFamily:TH.mono }}>Out: {fT(presenceOf(e).outAt)}</span>
+              <span style={{ fontSize:11,color:TH.text,fontFamily:TH.mono }}>Dur: {presenceOf(e).state==="in" ? fDur(presenceOf(e).inAt) : (presenceOf(e).inAt && presenceOf(e).outAt ? fDur(presenceOf(e).inAt, presenceOf(e).outAt) : "—")}</span>
+            </div>,
             e.enrolled?<Badge color="green" sm>✓</Badge>:<Badge color="gray" sm>Pending</Badge>,
             <span style={{ fontSize:11,color:TH.muted }}>{fRel(e.lastSeen)}</span>,
-            <div style={{ display:"flex",gap:4 }}>
-              <Btn v="ghost" sz="xs" onClick={ev=>{ev.stopPropagation();onNav("footprints");}}>👣</Btn>
-              <Btn v="ghost" sz="xs" onClick={ev=>{ev.stopPropagation();onNav("enrollment");}}>📷</Btn>
-              <Btn v="destructive" sz="xs" onClick={ev=>{ev.stopPropagation();setDel(e._id);}}>✕</Btn>
+            <div onClick={(ev) => ev.stopPropagation()}>
+              <select
+                defaultValue=""
+                onChange={(ev) => {
+                  const action = ev.target.value;
+                  if (!action) return;
+                  if (action === "edit") openEdit(e);
+                  if (action === "enroll") onEnroll?.(e);
+                  if (action === "footprints") onNav("footprints");
+                  if (action === "suspend") setSus(e._id);
+                  if (action === "restore") setRst(e._id);
+                  if (action === "delete") setDel(e._id);
+                  ev.target.value = "";
+                }}
+                style={{ padding:"6px 8px",borderRadius:8,fontSize:12,background:TH.surface,border:`1px solid ${TH.border}`,color:TH.text,outline:"none",minWidth:118 }}
+              >
+                <option value="">Actions...</option>
+                <option value="edit">Edit</option>
+                <option value="enroll">Face Enroll</option>
+                <option value="footprints">View Footprints</option>
+                {!empIsSuspended(e) ? <option value="suspend">Suspend</option> : <option value="restore">Restore</option>}
+                <option value="delete">Delete</option>
+              </select>
             </div>
           ]}))}/>
         <Pagination page={page} total={data?.total||0} per={PER} onChange={setPage}/>
       </Card>
 
-      {sel&&<Modal title={sel.name} onClose={()=>setSel(null)} footer={<div style={{ display:"flex",gap:8 }}>
-        <Btn sz="sm" onClick={()=>{setSel(null);onNav("enrollment");}}>📷 Enroll</Btn>
+      {sel&&<Modal title={sel.name} onClose={()=>setSel(null)} footer={<div style={{ display:"flex",gap:8,flexWrap:"wrap" }}>
+        <Btn sz="sm" onClick={()=>{ onEnroll?.(sel); setSel(null); }}>📷 Enroll</Btn>
+        <Btn v="secondary" sz="sm" loading={syncFaceBusy} onClick={doSyncFaceReaders} title="Push stored enrollment photo to Suprema readers via gateway">
+          ◈ Sync face to readers
+        </Btn>
         <Btn v="secondary" sz="sm" onClick={()=>{setSel(null);onNav("footprints");}}>👣 Footprints</Btn>
+        {!empIsSuspended(sel) && (
+          <Btn v="amber" sz="sm" title="Remove access on all readers immediately" onClick={()=>{ setSus(sel._id); setSel(null); }}>⏸ Suspend</Btn>
+        )}
+        {empIsSuspended(sel) && (
+          <Btn v="success" sz="sm" onClick={()=>{ setRst(sel._id); setSel(null); }}>↩ Restore</Btn>
+        )}
         <Btn v="destructive" sz="sm" onClick={()=>{setDel(sel._id);setSel(null);}}>Delete</Btn>
       </div>}>
         <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:9 }}>
@@ -3146,26 +4652,69 @@ function EmployeesPage({ onNav }) {
         </div>
       </Modal>}
 
-      {add&&<Modal title="Add Employee" onClose={()=>setAdd(false)} footer={<div style={{ display:"flex",gap:8,justifyContent:"flex-end" }}><Btn v="ghost" onClick={()=>setAdd(false)}>Cancel</Btn><Btn onClick={doAdd} disabled={!form.name}>Create Employee</Btn></div>}>
+      {add&&<Modal title={editingId ? "Edit Employee" : "Add Employee"} onClose={()=>{ setAdd(false); setEditingId(null); }} footer={<div style={{ display:"flex",gap:8,justifyContent:"flex-end" }}><Btn v="ghost" onClick={()=>{ setAdd(false); setEditingId(null); }}>Cancel</Btn><Btn onClick={doAdd} disabled={hasFormErrors}>{editingId ? "Save Changes" : "Create Employee"}</Btn></div>}>
         <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:14 }}>
-          <Field label="Pass Number"><Input value={form.employeeId} onChange={e=>setForm(p=>({...p,employeeId:e.target.value}))} placeholder="PASS-00001"/></Field>
-          <Field label="Card Id (CSN)" hint="Tap card on USB reader to auto-fill"><Input value={form.cardId} onChange={e=>setForm(p=>({...p,cardId:e.target.value}))} placeholder="Card serial number"/></Field>
-          <Field label="Employee Name" required><Input value={form.name} onChange={e=>setForm(p=>({...p,name:e.target.value}))} placeholder="Employee name"/></Field>
-          <Field label="Designation"><Input value={form.designation} onChange={e=>setForm(p=>({...p,designation:e.target.value}))} placeholder="Job title"/></Field>
-          <Field label="Department"><Input value={form.department} onChange={e=>setForm(p=>({...p,department:e.target.value}))} placeholder="Engineering"/></Field>
-          <Field label="Division"><Input value={form.division} onChange={e=>setForm(p=>({...p,division:e.target.value}))} placeholder="Operations"/></Field>
-          <Field label="Access Level"><Sel value={form.accessLevel} onChange={e=>setForm(p=>({...p,accessLevel:e.target.value}))} options={["L1 General","L2 Restricted","L3 Confidential","L4 Classified"].map(l=>({value:l,label:l}))}/></Field>
-          <Field label="Cardholder Status"><Sel value={form.cardholderStatus} onChange={e=>setForm(p=>({...p,cardholderStatus:e.target.value}))} options={["Active","Inactive","Suspended","Expired"].map(s=>({value:s,label:s}))}/></Field>
-          <Field label="Shift Schedule"><Input value={form.shiftSchedule} onChange={e=>setForm(p=>({...p,shiftSchedule:e.target.value}))} placeholder="Day Shift"/></Field>
-          <Field label="Pass Issue Date"><Input value={form.passIssueDate} onChange={e=>setForm(p=>({...p,passIssueDate:e.target.value}))} placeholder="dd/mm/yy" pattern="\d{2}/\d{2}/\d{2}"/></Field>
-          <Field label="Pass Expiry Date"><Input value={form.passExpiryDate} onChange={e=>setForm(p=>({...p,passExpiryDate:e.target.value}))} placeholder="dd/mm/yy" pattern="\d{2}/\d{2}/\d{2}"/></Field>
-          <Field label="Email Address"><Input value={form.email} onChange={e=>setForm(p=>({...p,email:e.target.value}))} type="email" placeholder="user@company.com"/></Field>
-          <Field label="Phone Number"><Input value={form.phone} onChange={e=>setForm(p=>({...p,phone:e.target.value}))} placeholder="+1-555-0000"/></Field>
-          <Field label="Line Manager"><Input value={form.lineManager} onChange={e=>setForm(p=>({...p,lineManager:e.target.value}))} placeholder="Manager name"/></Field>
+          <Field label="Pass Number" error={showFieldError("employeeId")}><Input value={form.employeeId} onChange={e=>setForm(p=>({...p,employeeId:e.target.value}))} onBlur={()=>markTouched("employeeId")} placeholder="PASS-00001" style={showFieldError("employeeId") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Employee Tag" error={showFieldError("employeeTag")}><Sel value={form.employeeTag} onChange={e=>setForm(p=>({...p,employeeTag:e.target.value}))} onBlur={()=>markTouched("employeeTag")} style={showFieldError("employeeTag") ? { borderColor:TH.red } : {}} options={EMPLOYEE_TAG_OPTIONS.map(t=>({ value:t, label:t }))}/></Field>
+          <Field label="Card Id (CSN)" hint={!showFieldError("cardId") ? "Tap card on USB reader to auto-fill" : ""} error={showFieldError("cardId")}><Input value={form.cardId} onChange={e=>setForm(p=>({...p,cardId:e.target.value}))} onBlur={()=>markTouched("cardId")} placeholder="Card serial number" style={showFieldError("cardId") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Employee Name" required error={showFieldError("name")}><Input value={form.name} onChange={e=>setForm(p=>({...p,name:e.target.value}))} onBlur={()=>markTouched("name")} placeholder="Employee name" style={showFieldError("name") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Designation" error={showFieldError("designation")}><Input value={form.designation} onChange={e=>setForm(p=>({...p,designation:e.target.value}))} onBlur={()=>markTouched("designation")} placeholder="Job title" style={showFieldError("designation") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Department" error={showFieldError("department")}><Input value={form.department} onChange={e=>setForm(p=>({...p,department:e.target.value}))} onBlur={()=>markTouched("department")} placeholder="Engineering" style={showFieldError("department") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Division" error={showFieldError("division")}><Input value={form.division} onChange={e=>setForm(p=>({...p,division:e.target.value}))} onBlur={()=>markTouched("division")} placeholder="Operations" style={showFieldError("division") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Sipass Access Profile" error={showFieldError("accessLevel")}><Sel value={form.accessLevel} onChange={e=>setForm(p=>({...p,accessLevel:e.target.value}))} onBlur={()=>markTouched("accessLevel")} style={showFieldError("accessLevel") ? { borderColor:TH.red } : {}} options={["L1 General","L2 Restricted","L3 Confidential","L4 Classified"].map(l=>({value:l,label:l}))}/></Field>
+          <Field label="Cardholder Status" error={showFieldError("cardholderStatus")}><Sel value={form.cardholderStatus} onChange={e=>setForm(p=>({...p,cardholderStatus:e.target.value}))} onBlur={()=>markTouched("cardholderStatus")} style={showFieldError("cardholderStatus") ? { borderColor:TH.red } : {}} options={["Active","Inactive","Suspended","Expired"].map(s=>({value:s,label:s}))}/></Field>
+          <Field label="Shift Schedule" error={showFieldError("shiftSchedule")}><Input value={form.shiftSchedule} onChange={e=>setForm(p=>({...p,shiftSchedule:e.target.value}))} onBlur={()=>markTouched("shiftSchedule")} placeholder="Day Shift" style={showFieldError("shiftSchedule") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Pass Issue Date" error={showFieldError("passIssueDate")}>
+            <div style={{ display:"grid",gridTemplateColumns:"1fr 42px",gap:8 }}>
+              <Input value={form.passIssueDate} onChange={e=>setForm(p=>({...p,passIssueDate:formatDateDMY(e.target.value)}))} onBlur={()=>markTouched("passIssueDate")} placeholder="dd/mm/yy" pattern="\d{2}/\d{2}/\d{2}" style={showFieldError("passIssueDate") ? { borderColor:TH.red } : {}}/>
+              <input
+                type="date"
+                value={dmyToISO(form.passIssueDate)}
+                onChange={e=>setForm(p=>({...p,passIssueDate:isoToDMY(e.target.value)}))}
+                onBlur={()=>markTouched("passIssueDate")}
+                style={{ width:"100%",padding:"9px 8px",borderRadius:8,fontSize:13,background:TH.card,border:`1px solid ${showFieldError("passIssueDate") ? TH.red : TH.border}`,color:TH.text,outline:"none",cursor:"pointer" }}
+              />
+            </div>
+          </Field>
+          <Field label="Pass Expiry Date" error={showFieldError("passExpiryDate")}>
+            <div style={{ display:"grid",gridTemplateColumns:"1fr 42px",gap:8 }}>
+              <Input value={form.passExpiryDate} onChange={e=>setForm(p=>({...p,passExpiryDate:formatDateDMY(e.target.value)}))} onBlur={()=>markTouched("passExpiryDate")} placeholder="dd/mm/yy" pattern="\d{2}/\d{2}/\d{2}" style={showFieldError("passExpiryDate") ? { borderColor:TH.red } : {}}/>
+              <input
+                type="date"
+                value={dmyToISO(form.passExpiryDate)}
+                onChange={e=>setForm(p=>({...p,passExpiryDate:isoToDMY(e.target.value)}))}
+                onBlur={()=>markTouched("passExpiryDate")}
+                style={{ width:"100%",padding:"9px 8px",borderRadius:8,fontSize:13,background:TH.card,border:`1px solid ${showFieldError("passExpiryDate") ? TH.red : TH.border}`,color:TH.text,outline:"none",cursor:"pointer" }}
+              />
+            </div>
+          </Field>
+          <Field label="Email Address" error={showFieldError("email")}><Input value={form.email} onChange={e=>setForm(p=>({...p,email:e.target.value}))} onBlur={()=>markTouched("email")} type="email" placeholder="user@company.com" style={showFieldError("email") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Phone Number" error={showFieldError("countryCode") || showFieldError("phone")}>
+            <div style={{ display:"grid",gridTemplateColumns:"170px 1fr",gap:8 }}>
+              <div>
+                <input
+                  list="country-codes"
+                  value={form.countryCode}
+                  onChange={e=>setForm(p=>({...p,countryCode:e.target.value}))}
+                  onBlur={()=>markTouched("countryCode")}
+                  placeholder="Search country/code"
+                  style={{ width:"100%",padding:"9px 12px",borderRadius:8,fontSize:13,background:TH.card,border:`1px solid ${showFieldError("countryCode") ? TH.red : TH.border}`,color:TH.text,outline:"none" }}
+                />
+                <datalist id="country-codes">
+                  {COUNTRY_DIAL_OPTIONS.map((c) => <option key={`${c.value}-${c.label}`} value={c.value}>{c.label}</option>)}
+                </datalist>
+              </div>
+              <Input value={form.phone} onChange={e=>setForm(p=>({...p,phone:normalizePhone(e.target.value)}))} onBlur={()=>markTouched("phone")} placeholder="501-234-567" style={showFieldError("phone") ? { borderColor:TH.red } : {}}/>
+            </div>
+          </Field>
+          <Field label="Line Manager" error={showFieldError("lineManager")}><Input value={form.lineManager} onChange={e=>setForm(p=>({...p,lineManager:e.target.value}))} onBlur={()=>markTouched("lineManager")} placeholder="Manager name" style={showFieldError("lineManager") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Line Manager Email Address" error={showFieldError("lineManagerEmail")}><Input value={form.lineManagerEmail} onChange={e=>setForm(p=>({...p,lineManagerEmail:e.target.value}))} onBlur={()=>markTouched("lineManagerEmail")} type="email" placeholder="manager@company.com" style={showFieldError("lineManagerEmail") ? { borderColor:TH.red } : {}}/></Field>
         </div>
       </Modal>}
 
-      {del&&<Confirm title="Delete Employee" message="This employee and all enrollment data will be permanently deleted." onConfirm={()=>doDel(del)} onCancel={()=>setDel(null)}/>}
+      {del&&<Confirm title="Delete Employee" message="Permanently removes this employee and enrollment data, and deletes their user from all Suprema readers (when gateway/sidecar are configured)." onConfirm={()=>doDel(del)} onCancel={()=>setDel(null)}/>}
+      {sus&&<Confirm title="Suspend access" message="Sets this employee to Suspended and removes their face/user from all readers immediately. They remain in the database and can be restored later." onConfirm={()=>doSuspend(sus)} onCancel={()=>setSus(null)}/>}
+      {rst&&<Confirm title="Restore employee" message="Marks this employee as Active again. If they need door access, sync or re-enroll their face to readers." onConfirm={()=>doRestore(rst)} onCancel={()=>setRst(null)}/>}
     </div>
   );
 }
@@ -3173,65 +4722,897 @@ function EmployeesPage({ onNav }) {
 /* ═══════════════════════════════════════════════════════════════════════
    FACE ENROLLMENT — Claude Vision AI
 ═══════════════════════════════════════════════════════════════════════ */
-function EnrollmentPage() {
+function EnrollmentPage({ preselectedEmployee, onNav }) {
   const { show } = useToast();
   const [step,   setStep]   = useState("select");
   const [emp,    setEmp]    = useState(null);
-  const [photo,  setPhoto]  = useState(null);
+  const [photos, setPhotos] = useState([]);
+  const [activePhotoIdx, setActivePhotoIdx] = useState(0);
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
   const [busy,   setBusy]   = useState(false);
   const [result, setResult] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [enrollProgress, setEnrollProgress] = useState({ pct: 0, label: "" });
+  const [bulkItems, setBulkItems] = useState([]);
+  const [bulkRunning, setBulkRunning] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState({ done: 0, total: 0, label: "" });
+  const [bulkSheetRows, setBulkSheetRows] = useState([]);
+  const [bulkSheetName, setBulkSheetName] = useState("");
   const [search, setSearch] = useState("");
   const fileRef = useRef(null);
+  const bulkFileRef = useRef(null);
+  const bulkSheetRef = useRef(null);
+  const dragRef = useRef({ dragging: false, startX: 0, startY: 0, baseX: 0, baseY: 0 });
 
   const { data, loading } = useFetch(()=>api.employees({limit:48,search}),[search],{employees:[]});
   const emps = data?.employees||[];
+  const employeePhoto = (e) => e?.photo || e?.photoUrl || e?.image || e?.imageUrl || e?.facePhoto || e?.faceImage || e?.snapshot || e?.snapshotUrl || null;
+
+  const activePhoto = photos[activePhotoIdx] || null;
+  const currentResult = result?.allResults?.find((r) => r._photoIdx === activePhotoIdx) || result;
+  const verdictRank = (v) => ({ APPROVE: 4, CONDITIONAL: 3, REJECT: 2, FRAUD: 1 }[String(v || "").toUpperCase()] || 0);
+  const scoreOf = (r) => Number(r?.qualityScore || 0) + Number(r?.livenessScore || 0) + Number(r?.depthScore || 0);
+  const clampPct = (n) => Math.max(0, Math.min(100, Math.round(Number(n) || 0)));
+  const consensusFrom = (results = []) => {
+    const ranked = [...results].sort((a, b) => {
+      const vr = verdictRank(b.verdict) - verdictRank(a.verdict);
+      if (vr !== 0) return vr;
+      return scoreOf(b) - scoreOf(a);
+    });
+    const top = ranked.slice(0, Math.min(3, ranked.length));
+    const weights = [0.5, 0.3, 0.2];
+    const verdictScore = (v) => ({ APPROVE: 1, CONDITIONAL: 0.65, REJECT: 0.25, FRAUD: 0 }[String(v || "").toUpperCase()] ?? 0.2);
+    let wTotal = 0;
+    let passScore = 0;
+    let q = 0;
+    let l = 0;
+    let d = 0;
+    let real = 0;
+    let centered = 0;
+    let eyes = 0;
+    let fraudVotes = 0;
+    top.forEach((r, i) => {
+      const w = weights[i] || 0.1;
+      wTotal += w;
+      passScore += verdictScore(r.verdict) * w;
+      q += Number(r?.qualityScore || 0) * w;
+      l += Number(r?.livenessScore || 0) * w;
+      d += Number(r?.depthScore || 0) * w;
+      real += (r?.isRealHuman ? 1 : 0) * w;
+      centered += (r?.faceCentered ? 1 : 0) * w;
+      eyes += (r?.eyesVisible ? 1 : 0) * w;
+      if (String(r?.verdict || "").toUpperCase() === "FRAUD" || r?.isFakeDetected) fraudVotes += w;
+    });
+    const safeDiv = (n) => (wTotal ? n / wTotal : 0);
+    const qualityScore = Math.round(safeDiv(q));
+    const livenessScore = Math.round(safeDiv(l));
+    const depthScore = Math.round(safeDiv(d));
+    const passRatio = safeDiv(passScore);
+    const blended = (passRatio * 100 * 0.55) + (qualityScore * 0.2) + (livenessScore * 0.15) + (depthScore * 0.1);
+    const consensusConfidence = clampPct(blended - (fraudVotes >= 0.45 ? 35 : 0));
+    let verdict = "APPROVE";
+    let recommendation = "High confidence across top frames.";
+    if (fraudVotes >= 0.45) {
+      verdict = "FRAUD";
+      recommendation = "Spoof/fraud indicators detected across frames.";
+    } else if (passRatio >= 0.78 && qualityScore >= 78 && livenessScore >= 74 && depthScore >= 70) {
+      verdict = "APPROVE";
+      recommendation = "Face quality is strong and consistent across top frames.";
+    } else if (passRatio >= 0.56) {
+      verdict = "CONDITIONAL";
+      recommendation = "Face is usable but improve lighting/angle for stronger accuracy.";
+    } else {
+      verdict = "REJECT";
+      recommendation = "Low confidence across top frames. Retake with frontal, well-lit photos.";
+    }
+    const topOne = top[0] || ranked[0] || {};
+    return {
+      ...topOne,
+      verdict,
+      recommendation,
+      qualityScore,
+      livenessScore,
+      depthScore,
+      isRealHuman: safeDiv(real) >= 0.6,
+      faceCentered: safeDiv(centered) >= 0.6,
+      eyesVisible: safeDiv(eyes) >= 0.6,
+      isFakeDetected: fraudVotes >= 0.45,
+      allResults: ranked,
+      analyzedPhotos: ranked.length,
+      consensusTopN: top.length,
+      consensusConfidence
+    };
+  };
+  const getConfidence = (r) => {
+    if (!r) return null;
+    if (r?.consensusConfidence != null) return clampPct(r.consensusConfidence);
+    const verdictWeight = ({ APPROVE: 1, CONDITIONAL: 0.68, REJECT: 0.3, FRAUD: 0.05 }[String(r?.verdict || "").toUpperCase()] ?? 0.4);
+    const avg = (Number(r?.qualityScore || 0) + Number(r?.livenessScore || 0) + Number(r?.depthScore || 0)) / 3;
+    const base = (avg * 0.7) + (verdictWeight * 30);
+    return clampPct(base);
+  };
+  const confidencePct = getConfidence(currentResult);
+  const confidenceColor = confidencePct >= 80 ? "green" : confidencePct >= 60 ? "amber" : "red";
+  const getImageHash = (src) => new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = 9;
+        const h = 8;
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return resolve("");
+        ctx.drawImage(img, 0, 0, w, h);
+        const { data } = ctx.getImageData(0, 0, w, h);
+        const g = [];
+        for (let i = 0; i < data.length; i += 4) {
+          g.push((data[i] * 0.299) + (data[i + 1] * 0.587) + (data[i + 2] * 0.114));
+        }
+        let bits = "";
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w - 1; x++) {
+            const a = g[y * w + x];
+            const b = g[y * w + x + 1];
+            bits += a > b ? "1" : "0";
+          }
+        }
+        resolve(bits);
+      } catch {
+        resolve("");
+      }
+    };
+    img.onerror = () => resolve("");
+    img.src = src;
+  });
+  const hashDistance = (a = "", b = "") => {
+    if (!a || !b || a.length !== b.length) return 999;
+    let d = 0;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d++;
+    return d;
+  };
+  const downloadPhoto = (photo, idx = 0) => {
+    const src = photo?.enhancedSrc || photo?.src;
+    if (!src) return;
+    const a = document.createElement("a");
+    a.href = src;
+    const safeName = String(emp?.name || "employee").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+    a.download = `${safeName || "employee"}-photo-${idx + 1}.jpg`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+  const enhancePhotoLocal = (src) => new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement("canvas");
+        const MAX = 800;
+        const scale = Math.min(1, MAX / Math.max(img.width, img.height));
+        canvas.width = Math.round(img.width * scale);
+        canvas.height = Math.round(img.height * scale);
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return resolve(src);
+        ctx.filter = "contrast(1.12) brightness(1.06) saturate(1.04)";
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", 0.85));
+      } catch {
+        resolve(src);
+      }
+    };
+    img.onerror = () => resolve(src);
+    img.src = src;
+  });
+  const makeSupremaCompatiblePhoto = (src, mode = "balanced") => new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement("canvas");
+        const maxByMode = mode === "safe" ? 640 : 900;
+        const qualityByMode = mode === "safe" ? 0.92 : 0.9;
+        const scale = Math.min(1, maxByMode / Math.max(img.width, img.height));
+        canvas.width = Math.max(256, Math.round(img.width * scale));
+        canvas.height = Math.max(256, Math.round(img.height * scale));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return resolve(src);
+        ctx.filter = mode === "safe" ? "none" : "contrast(1.04) brightness(1.02)";
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", qualityByMode));
+      } catch {
+        resolve(src);
+      }
+    };
+    img.onerror = () => resolve(src);
+    img.src = src;
+  });
+  const parseBulkEmployeeToken = (name = "") =>
+    String(name || "")
+      .replace(/\.[^.]+$/, "")
+      .replace(/[_\-\s]+/g, " ")
+      .trim()
+      .toLowerCase();
+  const mapBulkTokenToEmployee = (token, list = []) => {
+    const t = String(token || "").trim().toLowerCase();
+    if (!t) return null;
+    return (
+      list.find((e) => String(e?.employeeId || "").trim().toLowerCase() === t) ||
+      list.find((e) => String(e?.name || "").trim().toLowerCase() === t) ||
+      null
+    );
+  };
+  const toBase64 = (buf) => {
+    try {
+      const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf || []);
+      let binary = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      return btoa(binary);
+    } catch {
+      return "";
+    }
+  };
+  const normalizeSheetPhotoDataUrl = (raw = "") => {
+    const txt = String(raw || "").trim();
+    if (!txt) return "";
+    if (/^data:image\/[a-zA-Z0-9.+-]+;base64,/i.test(txt)) return txt;
+    if (/^https?:\/\//i.test(txt)) return txt;
+    const stripped = txt.replace(/^base64,?/i, "").replace(/\s+/g, "");
+    if (!stripped) return "";
+    return `data:image/jpeg;base64,${stripped}`;
+  };
+  const readEmbeddedPhotosFromSheet = async (buf) => {
+    try {
+      const ExcelJS = await import("exceljs");
+      const wb = new ExcelJS.Workbook();
+      await wb.xlsx.load(buf);
+      const ws = wb.worksheets?.[0];
+      if (!ws || typeof ws.getImages !== "function") return new Map();
+      const out = new Map();
+      const imgs = ws.getImages();
+      for (const img of imgs || []) {
+        const rowNo = Number((img?.range?.tl?.nativeRow ?? img?.range?.tl?.row ?? -1)) + 1;
+        if (rowNo <= 1) continue;
+        const media = typeof wb.getImage === "function" ? wb.getImage(img.imageId) : null;
+        const ext = String(media?.extension || "jpeg").toLowerCase();
+        let b64 = "";
+        if (typeof media?.base64 === "string" && media.base64) {
+          b64 = media.base64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/i, "");
+        } else if (media?.buffer) {
+          b64 = toBase64(media.buffer);
+        }
+        if (!b64) continue;
+        out.set(rowNo, `data:image/${ext};base64,${b64}`);
+      }
+      return out;
+    } catch {
+      return new Map();
+    }
+  };
+  const normalizeBulkEmployeePayload = (r = {}) => {
+    const employeeId = String(r.employeeId || r.passNumber || r.pass_no || r["Pass Number"] || "").trim();
+    const name = String(r.employeeName || r.name || r["Employee Name"] || "").trim();
+    return {
+      employeeId,
+      name,
+      employeeTag: String(r.employeeTag || r["Employee Tag"] || "Al Wasl POD Access").trim() || "Al Wasl POD Access",
+      cardId: String(r.cardId || r.cardNumber || r.card || r["Card ID (CSN)"] || "").trim(),
+      designation: String(r.designation || r["Designation"] || "").trim(),
+      division: String(r.division || r["Division"] || "").trim(),
+      department: String(r.department || r.dept || r["Department"] || "").trim(),
+      accessLevel: String(r.accessLevel || r["SIPAS Access Profile"] || r["Access Level"] || "L1 General").trim() || "L1 General",
+      cardholderStatus: String(r.cardholderStatus || r.status || r["Cardholder Status"] || "Active").trim() || "Active",
+      shiftSchedule: String(r.shiftSchedule || r.shift || r["Shift Schedule"] || "Day Shift").trim() || "Day Shift",
+      passIssueDate: String(r.passIssueDate || r["Pass Issue Date"] || "").trim(),
+      passExpiryDate: String(r.passExpiryDate || r["Pass Expiry Date"] || "").trim(),
+      email: String(r.email || r["Email Address"] || "").trim(),
+      phone: String(r.phone || r["Phone Number"] || "").trim(),
+      lineManager: String(r.lineManager || r["Line Manager"] || "").trim(),
+      lineManagerEmail: String(r.lineManagerEmail || r["Line Manager Email Address"] || "").trim()
+    };
+  };
+  const readBulkSheet = async (file) => {
+    if (!file) return;
+    try {
+      const buf = await file.arrayBuffer();
+      const XLSX = await import("xlsx");
+      const wb = XLSX.read(buf, { type: "array" });
+      const first = wb.SheetNames?.[0];
+      if (!first) throw new Error("No sheet found");
+      const rows = XLSX.utils.sheet_to_json(wb.Sheets[first], { defval: "" });
+      const embeddedPhotos = await readEmbeddedPhotosFromSheet(buf);
+      const mapped = rows.map((r, i) => {
+        const rowNo = i + 2;
+        const employeeDoc = normalizeBulkEmployeePayload(r);
+        const employeeName = employeeDoc.name;
+        const photoFile = String(r.photoFile || r.photo || r.photoName || r["Photo File"] || "").trim();
+        const photoInline = normalizeSheetPhotoDataUrl(r.photoBase64 || r.photoDataUrl || r.photoUrl || "");
+        const photoEmbedded = embeddedPhotos.get(rowNo) || "";
+        return {
+          rowNo,
+          employeeId: employeeDoc.employeeId,
+          employeeName,
+          employeeDoc,
+          photoFile: parseBulkEmployeeToken(photoFile || employeeDoc.employeeId || employeeName),
+          photoSrc: photoInline || photoEmbedded
+        };
+      }).filter((r) => r.employeeId || r.employeeName || r.photoFile || r.photoSrc);
+      setBulkSheetRows(mapped);
+      setBulkSheetName(file.name || "sheet");
+      const fromSheet = mapped
+        .filter((r) => r.photoSrc)
+        .map((r) => {
+          const matched = emps.find((e) =>
+            (r.employeeId && String(e?.employeeId || "").trim().toLowerCase() === r.employeeId.toLowerCase()) ||
+            (r.employeeName && String(e?.name || "").trim().toLowerCase() === r.employeeName.toLowerCase())
+          );
+          return {
+            id: `sheet-${r.rowNo}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            fileName: `Sheet row ${r.rowNo}`,
+            src: r.photoSrc,
+            enhancedSrc: r.photoSrc,
+            employeeId: matched?._id || "",
+            employeeDraft: r.employeeDoc,
+            status: matched ? "ready" : (r.employeeDoc?.employeeId && r.employeeDoc?.name ? "ready" : "unmapped"),
+            message: matched
+              ? `Mapped to ${matched.name} (sheet)`
+              : (r.employeeDoc?.employeeId && r.employeeDoc?.name
+                  ? `Will create employee ${r.employeeDoc.name} (${r.employeeDoc.employeeId})`
+                  : "Missing Pass Number or Employee Name in sheet row")
+          };
+        });
+      if (fromSheet.length) setBulkItems((prev) => [...prev, ...fromSheet]);
+      const photoRows = fromSheet.length;
+      show(`Loaded ${mapped.length} rows from ${file.name}. Photos found in ${photoRows} row(s).`, "success");
+    } catch (e) {
+      show(e?.message || "Could not read Excel sheet", "error");
+    }
+  };
+  const downloadBulkSampleSheet = async () => {
+    try {
+      const XLSX = await import("xlsx");
+      const rows = [
+        {
+          employeeId: "PASS-00001",
+          employeeName: "Ali Wasl",
+          employeeTag: "Al Wasl POD Access",
+          cardId: "",
+          designation: "Engineer",
+          division: "Operations",
+          department: "Engineering",
+          accessLevel: "L1 General",
+          cardholderStatus: "Active",
+          shiftSchedule: "Day Shift",
+          passIssueDate: "01/05/26",
+          passExpiryDate: "31/12/26",
+          email: "ali.wasl@company.com",
+          phone: "+971 501234567",
+          lineManager: "Manager Name",
+          lineManagerEmail: "manager@company.com",
+          photoBase64: ""
+        }
+      ];
+      const ws = XLSX.utils.json_to_sheet(rows);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "Employees");
+      const note = XLSX.utils.aoa_to_sheet([
+        ["How to use bulk enrollment template"],
+        ["1) Fill all employee fields (same as Add Employee form)."],
+        ["2) Add photo in ONE of these ways per row:"],
+        ["   a) Put base64/data-url in photoBase64 column, OR"],
+        ["   b) Insert image on same row in Excel sheet (embedded image)."],
+        ["3) Upload sheet in Face Enrollment > Bulk enroll (remote)."]
+      ]);
+      XLSX.utils.book_append_sheet(wb, note, "Instructions");
+      const out = XLSX.write(wb, { type: "array", bookType: "xlsx" });
+      const blob = new Blob([out], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = "bulk-enrollment-template.xlsx";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(href);
+    } catch (e) {
+      show(e?.message || "Could not download sample template", "error");
+    }
+  };
+  const downloadFailedBulkRows = async () => {
+    try {
+      const failed = (bulkItems || []).filter((x) => x.status === "failed");
+      if (!failed.length) {
+        show("No failed rows to export.", "warning");
+        return;
+      }
+      const XLSX = await import("xlsx");
+      const rows = failed.map((row) => {
+        const draft = row.employeeDraft || {};
+        return {
+          employeeId: draft.employeeId || "",
+          employeeName: draft.name || "",
+          employeeTag: draft.employeeTag || "",
+          cardId: draft.cardId || "",
+          designation: draft.designation || "",
+          division: draft.division || "",
+          department: draft.department || "",
+          accessLevel: draft.accessLevel || "",
+          cardholderStatus: draft.cardholderStatus || "",
+          shiftSchedule: draft.shiftSchedule || "",
+          passIssueDate: draft.passIssueDate || "",
+          passExpiryDate: draft.passExpiryDate || "",
+          email: draft.email || "",
+          phone: draft.phone || "",
+          lineManager: draft.lineManager || "",
+          lineManagerEmail: draft.lineManagerEmail || "",
+          photoFile: row.fileName || "",
+          error: row.message || "Enrollment failed"
+        };
+      });
+      const ws = XLSX.utils.json_to_sheet(rows);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "FailedRows");
+      const out = XLSX.write(wb, { type: "array", bookType: "xlsx" });
+      const blob = new Blob([out], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = href;
+      a.download = "bulk-enrollment-failed-rows.xlsx";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(href);
+      show(`Exported ${failed.length} failed row(s).`, "success");
+    } catch (e) {
+      show(e?.message || "Could not export failed rows", "error");
+    }
+  };
+  const requeueFailedBulkRows = () => {
+    const hasFailed = (bulkItems || []).some((x) => x.status === "failed");
+    if (!hasFailed) {
+      show("No failed rows to requeue.", "warning");
+      return;
+    }
+    setBulkItems((prev) =>
+      prev.map((x) =>
+        x.status === "failed"
+          ? {
+              ...x,
+              status: x.employeeId || (x.employeeDraft?.employeeId && x.employeeDraft?.name) ? "ready" : "unmapped",
+              message: x.employeeId || (x.employeeDraft?.employeeId && x.employeeDraft?.name) ? "Requeued for retry" : "Select employee"
+            }
+          : x
+      )
+    );
+    show("Failed rows requeued.", "success");
+  };
+  const retryFailedNow = async () => {
+    const hasFailed = (bulkItems || []).some((x) => x.status === "failed");
+    if (!hasFailed) {
+      show("No failed rows to retry.", "warning");
+      return;
+    }
+    setBulkItems((prev) =>
+      prev.map((x) =>
+        x.status === "failed"
+          ? {
+              ...x,
+              status: x.employeeId || (x.employeeDraft?.employeeId && x.employeeDraft?.name) ? "ready" : "unmapped",
+              message: x.employeeId || (x.employeeDraft?.employeeId && x.employeeDraft?.name) ? "Requeued for retry" : "Select employee"
+            }
+          : x
+      )
+    );
+    show("Retry started for failed rows.", "info");
+    setTimeout(() => {
+      runBulkEnroll();
+    }, 0);
+  };
+  const bulkFailedCount = (bulkItems || []).filter((x) => x.status === "failed").length;
+  const bulkReadyRetryCount = (bulkItems || []).filter(
+    (x) => x.status === "failed" && (x.employeeId || (x.employeeDraft?.employeeId && x.employeeDraft?.name))
+  ).length;
 
   const analyze = async () => {
-    if (!photo||!emp) return;
+    if (!photos.length || !emp) return;
     setBusy(true); setResult(null);
     try {
-      const base64 = photo.split(",")[1];
-      const r = await api.analyzePhoto({ base64, employeeId:emp._id, employeeName:emp.name });
-      setResult(r);
+      const results = [];
+      for (let i = 0; i < photos.length; i++) {
+        const base64 = String(photos[i]?.enhancedSrc || photos[i]?.src || "").split(",")[1];
+        if (!base64) continue;
+        try {
+          const r = await api.analyzePhoto({ base64, employeeId:emp._id, employeeName:emp.name });
+          results.push({ ...r, _photoIdx: i });
+        } catch {
+          // Continue with remaining photos so one failure doesn't stop full analysis.
+        }
+      }
+      if (!results.length) throw new Error("No valid photos found");
+      const consensus = consensusFrom(results);
+      setActivePhotoIdx(consensus._photoIdx || 0);
+      setResult(consensus);
+      setPan({ x: 0, y: 0 });
     } catch(e){ show(e.message,"error"); }
     finally { setBusy(false); }
   };
 
   const doEnroll = async () => {
+    if (!activePhoto?.src) {
+      show("Please upload and preview a photo first.", "warning");
+      return;
+    }
+    const analyzed = Array.isArray(result?.allResults) ? result.allResults : (currentResult ? [currentResult] : []);
+    if (!analyzed.length) {
+      show("Please click Save first to validate photo(s).", "warning");
+      return;
+    }
     setSaving(true);
+    setEnrollProgress({ pct: 8, label: "Preparing photo…" });
     try {
-      await api.enroll({ employeeId:emp._id, photoBase64:photo.split(",")[1], analysisResult:result });
-      show(`${emp.name} enrolled!`,"success");
-      setStep("select"); setEmp(null); setPhoto(null); setResult(null);
+      const idx = Number(currentResult?._photoIdx ?? activePhotoIdx ?? 0);
+      const p = photos[idx];
+      const srcOriginal = p?.src || "";
+      const srcEnhanced = p?.enhancedSrc || "";
+      const chosenSrc = srcOriginal || srcEnhanced;
+      const compatSrc = await makeSupremaCompatiblePhoto(chosenSrc, "balanced");
+      setEnrollProgress({ pct: 24, label: "Converting to device-compatible JPEG…" });
+      const photoBase64 = String(compatSrc).split(",")[1];
+      if (!photoBase64) {
+        show("Could not read photo data.", "error");
+        return;
+      }
+      setEnrollProgress({ pct: 56, label: "Pushing to reader (attempt 1/2)…" });
+      let er = await api.enroll({
+        employeeId: emp._id,
+        photoBase64,
+        analysisResult: currentResult || analyzed[0],
+        photoOnlyAccess: true
+      });
+      const firstPushErr = String(er?.devicePush?.results?.find?.((x) => !x.ok)?.error || "");
+      const normalizeFailed =
+        /BS_ERR_NORMALIZE_FACE_IMAGE|BS_ERR_NORMALIZE_FACE|Cannot normalize|Cannot extract face template/i.test(
+          firstPushErr
+        );
+      const enhancedBase64 = String(srcEnhanced).split(",")[1];
+      // Fallback: if device rejects the raw upload image for normalization, retry with enhanced JPEG.
+      if (normalizeFailed && enhancedBase64 && enhancedBase64 !== photoBase64) {
+        setEnrollProgress({ pct: 72, label: "Retrying with safer JPEG profile (attempt 2/2)…" });
+        const safeSrc = await makeSupremaCompatiblePhoto(srcEnhanced || chosenSrc, "safe");
+        er = await api.enroll({
+          employeeId: emp._id,
+          photoBase64: String(safeSrc).split(",")[1] || enhancedBase64,
+          analysisResult: currentResult || analyzed[0],
+          photoOnlyAccess: true
+        });
+      }
+      const dp = er?.devicePush;
+      let line = `${emp.name} enrolled with photo-only access — face saved.`;
+      if (dp?.skipped) {
+        if (dp.reason === "no_sidecar")
+          line += " G-SDK sidecar not set; face was not pushed to the reader. Set GSDK_SIDECAR_URL on the API or use BioStar 2 / on-device enroll.";
+        else if (dp.reason === "no_gateway")
+          line +=
+            " GSDK_GATEWAY is not set — API cannot reach device_gateway gRPC (e.g. 192.168.0.200:4100 or host.docker.internal:4100 in Docker). Face was not pushed to the reader.";
+        else if (dp.reason === "disabled") line += " (Device push disabled on server.)";
+        else if (dp.note) line += ` ${dp.note}`;
+      } else if (dp?.attempted && Array.isArray(dp.results) && dp.results.length) {
+        const okC = dp.results.filter((r) => r.ok).length;
+        const addedC = dp.results.filter((r) => r.ok && r.readerUserAdded !== false).length;
+        const faceVerifiedC = dp.results.filter((r) => r.ok && (r.faceSaved === true || r?.scanEnrollFallback?.faceSaved === true)).length;
+        if (okC === dp.results.length && faceVerifiedC === dp.results.length) {
+          line += ` Employee added to readers and face enrolled perfectly (${faceVerifiedC}/${dp.results.length}).`;
+        } else {
+          line += ` Reader template sync: ${okC}/${dp.results.length}. User added: ${addedC}/${dp.results.length}. Face verified: ${faceVerifiedC}/${dp.results.length}.`;
+        }
+        const hintOk = dp.results.find((r) => r.ok && r.hint)?.hint;
+        const fullySuccessful = okC === dp.results.length && faceVerifiedC === dp.results.length;
+        if (hintOk && !fullySuccessful) line += ` ${hintOk}`;
+        const err1 = dp.results.find((r) => !r.ok)?.error;
+        const explainSyncErr = (e) => {
+          const s = String(e || "").trim();
+          if (!s) return "";
+          if (
+            /BS_ERR_NORMALIZE_FACE_IMAGE|BS_ERR_NORMALIZE_FACE|Cannot normalize the unwrapped jpeg image|Cannot normalize the unwarped jpeg image|Cannot normalize the unwrapped|Cannot normalize\b/i.test(
+              s
+            )
+          ) {
+            return "Photo not suitable for device normalization - use a clearer frontal photo, or use Live enroll on device.";
+          }
+          if (/Cannot extract face template|EXTRACT_FACE_TEMPLATE/i.test(s)) {
+            return "Device could not extract a valid face template from this photo - try another photo or use Live enroll on device.";
+          }
+          if (/extract returned empty template|empty template data/i.test(s)) {
+            return "Reader Normalize/Extract returned no template bytes for this upload. Use a clear frontal JPEG/PNG (avoid WebP), rebuild/restart gsdk-sidecar after updating, or use Live enroll on device.";
+          }
+          if (/^http_error$/i.test(s) || s === "unknown") {
+            return "Sidecar returned an unreadable error — rebuild/restart gsdk-sidecar (needs large JSON for photos), confirm GSDK_SIDECAR_URL, then enroll again.";
+          }
+          if (/413|payload too large|entity too large/i.test(s)) {
+            return "Photo request too large for sidecar — update gsdk-sidecar (12mb JSON body) and retry.";
+          }
+          if (/^HTTP\s+50[0-9]/i.test(s) || /failed|econnrefused|fetch/i.test(s)) {
+            return `${s} Check GSDK_GATEWAY, TLS, reader connected to gateway, and My Devices → Sync for supremaDeviceId.`;
+          }
+          return s;
+        };
+        if (err1) line += ` ${explainSyncErr(err1)}`;
+      } else if (dp?.note) {
+        line += ` ${dp.note}`;
+      }
+      const warn = Boolean(dp?.attempted && dp.results?.some?.((r) => !r.ok));
+      setEnrollProgress({ pct: 100, label: warn ? "Finished with warnings." : "Enrollment completed." });
+      show(line, warn ? "warning" : "success");
+      setStep("select"); setEmp(null); setPhotos([]); setActivePhotoIdx(0); setZoom(1); setPan({ x: 0, y: 0 }); setResult(null);
     } catch(e){ show(e.message,"error"); }
-    finally { setSaving(false); }
+    finally {
+      setSaving(false);
+      setTimeout(() => setEnrollProgress({ pct: 0, label: "" }), 700);
+    }
   };
 
-  const onFile = e => {
-    const f=e.target.files?.[0]; if(!f)return;
+  const processEnrollmentFiles = async (files) => {
+    const list = Array.from(files || []);
+    if (!list.length) return;
+    const remainingSlots = Math.max(0, 10 - photos.length);
+    if (remainingSlots <= 0) {
+      show("Maximum 10 photos allowed.", "warning");
+      return;
+    }
+    const selected = list.slice(0, remainingSlots);
+    if (list.length > remainingSlots) {
+      show(`Only ${remainingSlots} more photo(s) can be added (max 10).`, "warning");
+    }
+    const readFile = (f) => new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = (ev) => resolve(ev.target.result);
+      r.onerror = () => reject(new Error("Failed to read photo file"));
+      r.readAsDataURL(f);
+    });
+    const getDims = (src) => new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve({ w: img.width, h: img.height });
+      img.onerror = () => resolve({ w: 0, h: 0 });
+      img.src = src;
+    });
+    try {
+      const accepted = [];
+      let refHash = photos[0]?.hash || "";
+      if (!refHash && photos[0]?.enhancedSrc) refHash = await getImageHash(photos[0].enhancedSrc);
+      let rejectedDifferentPerson = 0;
+      const existingHashes = photos.map((p) => p?.hash).filter(Boolean);
+      for (const f of selected) {
+        if (!String(f.type || "").startsWith("image/")) continue;
+        if (f.size > 10 * 1024 * 1024) continue;
+        const src = await readFile(f);
+        const dims = await getDims(src);
+        if (dims.w < 180 || dims.h < 180) continue;
+        const enhancedSrc = await enhancePhotoLocal(src);
+        const hash = await getImageHash(enhancedSrc);
+        if (!refHash) refHash = hash;
+        // Compare against reference and all previously accepted hashes.
+        // Accept if it is close to at least one known photo.
+        const distances = [];
+        if (refHash && hash) distances.push(hashDistance(refHash, hash));
+        for (const h of existingHashes) distances.push(hashDistance(h, hash));
+        for (const h of accepted.map((a) => a.hash).filter(Boolean)) distances.push(hashDistance(h, hash));
+        const minDist = distances.length ? Math.min(...distances) : 0;
+        if (distances.length && minDist > 34) {
+          rejectedDifferentPerson++;
+          continue;
+        }
+        accepted.push({ src, enhancedSrc, name: f.name, hash });
+      }
+      if (!accepted.length) {
+        show("Photos are not acceptable or look like a different person.", "warning");
+        return;
+      }
+      if (rejectedDifferentPerson > 0) {
+        show(`${rejectedDifferentPerson} photo(s) were rejected because they look like a different person.`, "warning");
+      }
+      setPhotos((prev) => {
+        const next = [...prev, ...accepted];
+        setActivePhotoIdx(Math.max(0, next.length - accepted.length));
+        return next;
+      });
+      setZoom(1);
+      setPan({ x: 0, y: 0 });
+      setResult(null);
+    } catch {
+      show("Could not process selected photos.", "error");
+    }
+  };
+  const onFile = async e => {
+    await processEnrollmentFiles(e.target.files);
     e.target.value="";
-    const r=new FileReader();
-    r.onload=ev=>{ setPhoto(ev.target.result); setResult(null); };
-    r.readAsDataURL(f);
+  };
+  const processBulkFiles = async (files) => {
+    const list = Array.from(files || []);
+    if (!list.length) return;
+    const readFile = (f) => new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = (ev) => resolve(ev.target.result);
+      r.onerror = () => reject(new Error("Failed to read photo file"));
+      r.readAsDataURL(f);
+    });
+    const rows = [];
+    for (const f of list) {
+      if (!String(f.type || "").startsWith("image/")) continue;
+      if (f.size > 10 * 1024 * 1024) continue;
+      try {
+        const src = await readFile(f);
+        const enhancedSrc = await enhancePhotoLocal(src);
+        const token = parseBulkEmployeeToken(f.name);
+        const sheetMatch = bulkSheetRows.find((r) => r.photoFile && r.photoFile === token);
+        const matched = sheetMatch
+          ? (emps.find((e) =>
+              (sheetMatch.employeeId && String(e?.employeeId || "").trim().toLowerCase() === sheetMatch.employeeId.toLowerCase()) ||
+              (sheetMatch.employeeName && String(e?.name || "").trim().toLowerCase() === sheetMatch.employeeName.toLowerCase())
+            ) || mapBulkTokenToEmployee(token, emps))
+          : mapBulkTokenToEmployee(token, emps);
+        rows.push({
+          id: `${f.name}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          fileName: f.name,
+          src,
+          enhancedSrc,
+          employeeId: matched?._id || "",
+          status: matched ? "ready" : "unmapped",
+          message: matched ? `Mapped to ${matched.name}${sheetMatch ? " (sheet)" : ""}` : "No auto match. Select employee manually."
+        });
+      } catch {}
+    }
+    if (!rows.length) {
+      show("No valid photos selected for bulk enrollment.", "warning");
+      return;
+    }
+    setBulkItems((prev) => [...prev, ...rows]);
+  };
+  const runBulkEnroll = async () => {
+    const runRows = bulkItems.filter(
+      (x) => x.status !== "success" && x.src && (x.employeeId || (x.employeeDraft?.employeeId && x.employeeDraft?.name))
+    );
+    if (!runRows.length) {
+      show("Add at least one row with photo + employee details before bulk enroll.", "warning");
+      return;
+    }
+    setBulkRunning(true);
+    setBulkProgress({ done: 0, total: runRows.length, label: "Starting bulk enrollment…" });
+    try {
+      let done = 0;
+      let successCount = 0;
+      let failedCount = 0;
+      for (const row of runRows) {
+        let targetEmp = emps.find((e) => e._id === row.employeeId);
+        if (!targetEmp && row.employeeDraft?.employeeId) {
+          targetEmp = emps.find((e) =>
+            String(e?.employeeId || "").trim().toLowerCase() === String(row.employeeDraft.employeeId || "").trim().toLowerCase()
+          );
+        }
+        if (!targetEmp && row.employeeDraft?.name) {
+          targetEmp = emps.find((e) =>
+            String(e?.name || "").trim().toLowerCase() === String(row.employeeDraft.name || "").trim().toLowerCase()
+          );
+        }
+        try {
+          if (!targetEmp) {
+            if (!row.employeeDraft?.employeeId || !row.employeeDraft?.name) throw new Error("Missing Pass Number or Employee Name");
+            const created = await api.empCreate(normalizeBulkEmployeePayload(row.employeeDraft));
+            targetEmp = created;
+            setBulkItems((prev) => prev.map((x) => (x.id === row.id ? { ...x, employeeId: created?._id || "", message: "Employee created from sheet" } : x)));
+          }
+          const compatible = await makeSupremaCompatiblePhoto(row.enhancedSrc || row.src, "balanced");
+          const photoBase64 = String(compatible || "").split(",")[1];
+          if (!photoBase64) throw new Error("Invalid image data");
+          const analysis = await api.analyzePhoto({ base64: photoBase64, employeeId: targetEmp._id, employeeName: targetEmp.name });
+          let enrollResult = await api.enroll({
+            employeeId: targetEmp._id,
+            photoBase64,
+            analysisResult: analysis,
+            photoOnlyAccess: true
+          });
+          const firstPushErr = String(enrollResult?.devicePush?.results?.find?.((x) => !x.ok)?.error || "");
+          const normalizeFailed =
+            /BS_ERR_NORMALIZE_FACE_IMAGE|BS_ERR_NORMALIZE_FACE|Cannot normalize|Cannot extract face template/i.test(firstPushErr);
+          if (normalizeFailed) {
+            const safeSrc = await makeSupremaCompatiblePhoto(row.enhancedSrc || row.src, "safe");
+            const safeBase64 = String(safeSrc || "").split(",")[1];
+            if (safeBase64) {
+              const safeAnalysis = await api.analyzePhoto({ base64: safeBase64, employeeId: targetEmp._id, employeeName: targetEmp.name });
+              enrollResult = await api.enroll({
+                employeeId: targetEmp._id,
+                photoBase64: safeBase64,
+                analysisResult: safeAnalysis,
+                photoOnlyAccess: true
+              });
+            }
+          }
+          successCount++;
+          setBulkItems((prev) =>
+            prev.map((x) => (x.id === row.id ? { ...x, status: "success", message: "Enrolled successfully" } : x))
+          );
+        } catch (e) {
+          failedCount++;
+          setBulkItems((prev) =>
+            prev.map((x) => (x.id === row.id ? { ...x, status: "failed", message: e?.message || "Enrollment failed" } : x))
+          );
+        }
+        done++;
+        setBulkProgress({ done, total: runRows.length, label: `Processed ${done}/${runRows.length}` });
+      }
+      show(
+        `Bulk enrollment finished. Success: ${successCount}, Failed: ${failedCount}`,
+        failedCount ? "warning" : "success"
+      );
+    } finally {
+      setBulkRunning(false);
+    }
   };
 
   const VC = {APPROVE:TH.green,CONDITIONAL:TH.amber,REJECT:TH.red,FRAUD:TH.red};
+  useEffect(() => {
+    if (!preselectedEmployee?._id) return;
+    setEmp(preselectedEmployee);
+    setStep("upload");
+    setPhotos([]);
+    setActivePhotoIdx(0);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setResult(null);
+  }, [preselectedEmployee]);
+  useEffect(() => {
+    const onMove = (ev) => {
+      if (!dragRef.current.dragging) return;
+      const nx = dragRef.current.baseX + (ev.clientX - dragRef.current.startX);
+      const ny = dragRef.current.baseY + (ev.clientY - dragRef.current.startY);
+      setPan({ x: nx, y: ny });
+    };
+    const onUp = () => { dragRef.current.dragging = false; };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, []);
 
   if (step==="select") return (
     <div>
-      <PageHeader title="Face Enrollment" sub="Claude Vision AI analyzes photos and detects fakes automatically"/>
+      <PageHeader title="Face Enrollment" />
       <Card>
-        <div style={{ fontSize:14,fontWeight:700,color:TH.text,marginBottom:12 }}>Select Employee to Enroll</div>
+        <div style={{ display:"flex",justifyContent:"space-between",alignItems:"flex-start",gap:12,marginBottom:8,flexWrap:"wrap" }}>
+          <div>
+            <div style={{ fontSize:14,fontWeight:700,color:TH.text }}>Select Employee to Enroll</div>
+          </div>
+          <div style={{ display:"flex",gap:8,flexWrap:"wrap" }}>
+            <Btn sz="sm" v="ghost" icon="📦" onClick={()=>{ setStep("bulk"); setBulkItems([]); setBulkSheetRows([]); setBulkSheetName(""); setBulkProgress({ done:0,total:0,label:"" }); }}>
+              Bulk enroll (remote)
+            </Btn>
+            {typeof onNav === "function" && (
+              <Btn sz="sm" v="secondary" icon="+" onClick={()=>onNav("employees")}>Add employee</Btn>
+            )}
+          </div>
+        </div>
         <SearchBar value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search employee…" style={{ marginBottom:16 }}/>
-        {loading?<Loader/>:emps.length===0?<Empty icon="👥" text="No employees found" sub="Add employees first"/>:(
+        {loading?<Loader/>:emps.length===0?(
+          <div style={{ textAlign:"center",padding:"20px 0" }}>
+            <Empty icon="👥" text="No employees yet" sub="Create employees under People → Employees, then open Face Enrollment again."/>
+            {typeof onNav === "function" && (
+              <div style={{ marginTop:16 }}>
+                <Btn onClick={()=>onNav("employees")} icon="+">Go to Employees</Btn>
+              </div>
+            )}
+          </div>
+        ):(
           <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(220px,1fr))",gap:10 }}>
             {emps.map(e=>(
-              <div key={e._id} onClick={()=>{setEmp(e);setPhoto(null);setResult(null);setStep("upload");}}
+              <div key={e._id} onClick={()=>{setEmp(e);setPhotos([]);setActivePhotoIdx(0);setZoom(1);setPan({ x: 0, y: 0 });setResult(null);setStep("upload");}}
                 style={{ display:"flex",gap:10,alignItems:"center",padding:"11px 14px",background:TH.surface,borderRadius:10,border:`1px solid ${TH.border}`,cursor:"pointer",transition:"all .14s" }}
                 onMouseEnter={el=>{ el.currentTarget.style.borderColor=TH.blue; el.currentTarget.style.background=TH.hover; }}
                 onMouseLeave={el=>{ el.currentTarget.style.borderColor=TH.border; el.currentTarget.style.background=TH.surface; }}>
-                <Avatar name={e.name} size={42} color={e.enrolled?TH.green:TH.blue}/>
+                <Avatar name={e.name} size={42} color={e.enrolled?TH.green:TH.blue} img={employeePhoto(e)}/>
                 <div style={{ flex:1,minWidth:0 }}>
                   <div style={{ fontSize:13,fontWeight:600,color:TH.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap" }}>{e.name}</div>
                   <div style={{ fontSize:11,color:TH.muted }}>{[e.designation,e.department].filter(Boolean).join(" · ")||"—"}</div>
@@ -3244,50 +5625,247 @@ function EnrollmentPage() {
       </Card>
     </div>
   );
+  if (step==="bulk") return (
+    <div>
+      <PageHeader title="Face Enrollment — Bulk Remote" sub="Batch upload photos and enroll multiple employees"
+        back="Employee List" onBack={()=>{ setStep("select"); setBulkItems([]); setBulkSheetRows([]); setBulkSheetName(""); setBulkProgress({ done:0,total:0,label:"" }); }}/>
+      <Card>
+        <div style={{ display:"flex",gap:8,alignItems:"center",marginBottom:12,flexWrap:"wrap" }}>
+          <Badge color="cyan" sm>③ Bulk / remote</Badge>
+          <span style={{ fontSize:12,color:TH.muted }}>
+            Upload Excel with employee fields + row photo (embedded image or photoBase64), then start one-click enrollment.
+          </span>
+        </div>
+        <input ref={bulkFileRef} type="file" accept="image/*" multiple onChange={e=>{ processBulkFiles(e.target.files); e.target.value=""; }} style={{ display:"none" }}/>
+        <input ref={bulkSheetRef} type="file" accept=".xlsx,.xls,.csv" onChange={e=>{ readBulkSheet(e.target.files?.[0]); e.target.value=""; }} style={{ display:"none" }}/>
+        <div onClick={()=>!bulkRunning&&bulkFileRef.current?.click()}
+          onDragOver={(e)=>{ e.preventDefault(); e.stopPropagation(); }}
+          onDrop={(e)=>{ e.preventDefault(); e.stopPropagation(); if (!bulkRunning) processBulkFiles(e.dataTransfer?.files); }}
+          style={{ padding:"24px 14px",borderRadius:12,border:`2px dashed ${TH.border}`,background:TH.surface,cursor:bulkRunning?"default":"pointer",textAlign:"center",marginBottom:12 }}>
+          <div style={{ fontSize:28,opacity:.18,marginBottom:6 }}>📦</div>
+          <div style={{ fontSize:14,fontWeight:700,color:TH.text }}>Drop or click to upload multiple photos</div>
+          <div style={{ fontSize:11,color:TH.muted,marginTop:5 }}>Supported: JPG/PNG up to 10MB each</div>
+        </div>
+        <div style={{ display:"flex",gap:8,marginBottom:12,flexWrap:"wrap" }}>
+          <Btn v="secondary" sz="sm" onClick={()=>bulkFileRef.current?.click()} disabled={bulkRunning}>Add photos</Btn>
+          <Btn v="ghost" sz="sm" onClick={()=>bulkSheetRef.current?.click()} disabled={bulkRunning}>Upload Excel sheet</Btn>
+          <Btn v="ghost" sz="sm" onClick={downloadBulkSampleSheet} disabled={bulkRunning}>Download sample</Btn>
+          <Btn
+            v="ghost"
+            sz="sm"
+            onClick={downloadFailedBulkRows}
+            disabled={bulkRunning || bulkFailedCount === 0}
+          >
+            Download failed rows
+          </Btn>
+          <Btn
+            v="ghost"
+            sz="sm"
+            onClick={requeueFailedBulkRows}
+            disabled={bulkRunning || bulkFailedCount === 0}
+          >
+            Requeue failed only
+          </Btn>
+          <Btn
+            v="secondary"
+            sz="sm"
+            onClick={retryFailedNow}
+            disabled={bulkRunning || bulkReadyRetryCount === 0}
+          >
+            Retry now
+          </Btn>
+          <Badge color={bulkFailedCount ? "red" : "gray"} sm>{`Failed: ${fNum(bulkFailedCount)}`}</Badge>
+          <Badge color={bulkReadyRetryCount ? "amber" : "gray"} sm>{`Ready to retry: ${fNum(bulkReadyRetryCount)}`}</Badge>
+          <Btn v="ghost" sz="sm" onClick={()=>setBulkItems([])} disabled={bulkRunning || !bulkItems.length}>Clear list</Btn>
+          <Btn
+            v="success"
+            sz="sm"
+            onClick={runBulkEnroll}
+            loading={bulkRunning}
+            disabled={!bulkItems.some((x) => x.src && (x.employeeId || (x.employeeDraft?.employeeId && x.employeeDraft?.name)))}
+          >
+            Start bulk enroll
+          </Btn>
+          {!!bulkProgress.total && (
+            <span style={{ fontSize:12,color:TH.muted,alignSelf:"center" }}>{bulkProgress.label}</span>
+          )}
+        </div>
+        {bulkSheetName && (
+          <div style={{ fontSize:11,color:TH.muted,marginBottom:8 }}>
+            Sheet loaded: <b>{bulkSheetName}</b> ({bulkSheetRows.length} mapped rows)
+          </div>
+        )}
+        <Table
+          headers={["Photo","File","Employee","Status","Message"]}
+          rows={bulkItems.map((row) => {
+            const stColor = row.status === "success" ? "green" : row.status === "failed" ? "red" : row.status === "ready" ? "blue" : "amber";
+            return {
+              key: row.id,
+              cells: [
+                <img src={row.src} alt={row.fileName} style={{ width:44,height:44,objectFit:"cover",borderRadius:8,border:`1px solid ${TH.border}` }}/>,
+                <span style={{ fontSize:12,fontFamily:TH.mono }}>{row.fileName}</span>,
+                <Sel
+                  value={row.employeeId}
+                  onChange={(e)=>setBulkItems((prev)=>prev.map((x)=>x.id===row.id?{...x,employeeId:e.target.value,status:e.target.value?"ready":"unmapped",message:e.target.value?"Ready":"Select employee"}:x))}
+                  options={[{ value:"", label:"Select employee…" }, ...emps.map((e)=>({ value:e._id, label:`${e.name} (${e.employeeId || e._id})` }))]}
+                />,
+                <Badge color={stColor} sm>{row.status}</Badge>,
+                <span style={{ fontSize:11,color:TH.muted }}>{row.message}</span>
+              ]
+            };
+          })}
+          emptyText="No photos queued yet"
+        />
+      </Card>
+    </div>
+  );
+
+  const runLiveEnroll = async () => {
+    try {
+      show("Stand in front of the reader camera now…", "info");
+      const r = await api.empLiveEnroll(emp._id);
+      const rows = Array.isArray(r?.results) ? r.results : [];
+      const okRows = rows.filter((x) => x?.ok);
+      const total = rows.length || okRows.length || 1;
+      const addedCount = okRows.filter((x) => x?.readerUserAdded !== false).length;
+      const faceVerifiedCount = okRows.filter((x) => x?.faceSaved === true).length;
+      if (okRows.length > 0) {
+        if (addedCount === total && faceVerifiedCount === total) {
+          show(
+            `Employee added to reader(s) and face enrolled perfectly on ${faceVerifiedCount}/${total} reader(s).`,
+            "success"
+          );
+          return;
+        }
+        show(
+          `Reader update done: user added ${addedCount}/${total}, face verified ${faceVerifiedCount}/${total}.`,
+          faceVerifiedCount > 0 ? "success" : "warning"
+        );
+        return;
+      }
+      const firstErr = rows.find((x) => !x?.ok)?.error;
+      show(firstErr || r?.error || "Live enroll failed", "error");
+    } catch (e) {
+      show(e.message || "Live enroll failed", "error");
+    }
+  };
 
   return (
     <div>
-      <PageHeader title="Face Enrollment" sub={`Enrolling: ${emp?.name}`}
-        back="Employee List" onBack={()=>{setStep("select");setEmp(null);setPhoto(null);setResult(null);}}/>
+      <PageHeader title="Face Enrollment" sub={`${emp?.name} · choose remote photo or live capture`}
+        back="Employee List" onBack={()=>{setStep("select");setEmp(null);setPhotos([]);setActivePhotoIdx(0);setZoom(1);setPan({ x: 0, y: 0 });setResult(null);}}
+        action={<Btn sz="sm" v="ghost" icon="📦" onClick={()=>{ setStep("bulk"); setBulkItems([]); setBulkSheetRows([]); setBulkSheetName(""); setBulkProgress({ done:0,total:0,label:"" }); }}>Bulk enroll (remote)</Btn>}
+      />
+      <GlassCard color={TH.blue} style={{ padding:"14px 16px",marginBottom:14 }}>
+        <div style={{ fontSize:13,fontWeight:800,color:TH.text,marginBottom:8 }}>Two ways to enroll Visual Face</div>
+        <div style={{ marginBottom:8 }}>
+          <Badge color="green" sm>Photo-only access mode enabled (Face Only)</Badge>
+        </div>
+        <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:14,alignItems:"start" }}>
+          <div>
+            <Badge color="cyan" sm>① Remote / off-site</Badge>
+          </div>
+          <div>
+            <Badge color="green" sm>② Live on reader</Badge>
+            <div style={{ marginTop:10 }}>
+              <Btn v="primary" sz="sm" icon="📷" onClick={runLiveEnroll}>Live enroll on device</Btn>
+            </div>
+          </div>
+        </div>
+      </GlassCard>
       <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:16 }}>
-        {/* Upload */}
+        {/* Upload — remote Visual Face */}
         <Card>
+          <div style={{ fontSize:13,fontWeight:700,color:TH.text,marginBottom:10 }}>Remote Visual Face — upload photo</div>
           <div style={{ display:"flex",gap:10,alignItems:"center",marginBottom:18,paddingBottom:14,borderBottom:`1px solid ${TH.border}` }}>
-            <Avatar name={emp?.name} size={42} color={TH.blue}/>
+            <Avatar name={emp?.name} size={42} color={TH.blue} img={employeePhoto(emp)}/>
             <div><div style={{ fontWeight:700,color:TH.text }}>{emp?.name}</div><div style={{ fontSize:12,color:TH.muted }}>{[emp?.designation,emp?.department].filter(Boolean).join(" · ")}{(emp?.designation||emp?.department)?" · ":""}{emp?.employeeId||emp?._id}</div></div>
           </div>
 
-          <input ref={fileRef} type="file" accept="image/*" onChange={onFile} style={{ display:"none" }}/>
+          <input ref={fileRef} type="file" accept="image/*" multiple onChange={onFile} style={{ display:"none" }}/>
           <div onClick={()=>!busy&&fileRef.current?.click()}
-            style={{ padding:"28px 16px",background:TH.surface,border:`2px dashed ${photo?TH.blue:TH.border}`,borderRadius:12,textAlign:"center",cursor:busy?"default":"pointer",marginBottom:14,transition:"all .15s" }}
+            onDragOver={(e)=>{ e.preventDefault(); e.stopPropagation(); }}
+            onDrop={(e)=>{ e.preventDefault(); e.stopPropagation(); if (!busy) processEnrollmentFiles(e.dataTransfer?.files); }}
+            style={{ padding:"28px 16px",background:TH.surface,border:`2px dashed ${activePhoto?TH.blue:TH.border}`,borderRadius:12,textAlign:"center",cursor:busy?"default":"pointer",marginBottom:14,transition:"all .15s" }}
             onMouseEnter={e=>{ if(!busy)e.currentTarget.style.borderColor=TH.blue; }}
-            onMouseLeave={e=>{ e.currentTarget.style.borderColor=photo?TH.blue:TH.border; }}>
+            onMouseLeave={e=>{ e.currentTarget.style.borderColor=activePhoto?TH.blue:TH.border; }}>
             {busy?(
               <div style={{ display:"flex",flexDirection:"column",alignItems:"center",gap:10 }}>
                 <div style={{ width:40,height:40,border:`3px solid ${TH.border}`,borderTop:`3px solid ${TH.blue}`,borderRadius:"50%" }} className="spin"/>
                 <div style={{ fontSize:14,fontWeight:700,color:TH.text }}>Claude Vision Analyzing…</div>
                 <div style={{ fontSize:12,color:TH.muted }}>Checking: real human · liveness · quality · anti-spoof · depth</div>
               </div>
-            ):photo?(
+            ):activePhoto?(
               <div style={{ display:"flex",flexDirection:"column",alignItems:"center",gap:8 }}>
-                <img src={photo} style={{ width:120,height:140,objectFit:"cover",borderRadius:10,border:`2px solid ${TH.blue}`,boxShadow:`0 4px 20px ${TH.blueGlow}` }}/>
+                <div
+                  onClick={(ev) => ev.stopPropagation()}
+                  onMouseDown={(ev) => {
+                    ev.stopPropagation();
+                    dragRef.current.dragging = true;
+                    dragRef.current.startX = ev.clientX;
+                    dragRef.current.startY = ev.clientY;
+                    dragRef.current.baseX = pan.x;
+                    dragRef.current.baseY = pan.y;
+                  }}
+                  style={{ width:150,height:170,overflow:"hidden",borderRadius:10,border:`2px solid ${TH.blue}`,boxShadow:`0 4px 20px ${TH.blueGlow}`,display:"flex",alignItems:"center",justifyContent:"center",background:TH.card,cursor:"grab" }}>
+                  <img src={activePhoto.src} style={{ width:120,height:140,objectFit:"cover",borderRadius:10,transform:`translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,transition:"transform .12s" }}/>
+                </div>
                 <div style={{ fontSize:12,color:TH.muted }}>Click to change</div>
+                <div style={{ display:"flex",gap:6,alignItems:"center" }}>
+                  <Btn sz="xs" v="ghost" onClick={(ev)=>{ev.stopPropagation(); setZoom(z=>Math.max(0.8, Number((z-0.1).toFixed(2))));}}>−</Btn>
+                  <span style={{ fontSize:11,color:TH.muted,minWidth:42,textAlign:"center" }}>{Math.round(zoom*100)}%</span>
+                  <Btn sz="xs" v="ghost" onClick={(ev)=>{ev.stopPropagation(); setZoom(z=>Math.min(3, Number((z+0.1).toFixed(2))));}}>+</Btn>
+                  <Btn sz="xs" v="ghost" onClick={(ev)=>{ev.stopPropagation(); setPan({ x: 0, y: 0 });}}>Reset</Btn>
+                  <Btn sz="xs" v="ghost" onClick={(ev)=>{ev.stopPropagation(); downloadPhoto(activePhoto, activePhotoIdx);}}>Download</Btn>
+                </div>
+                {photos.length > 1 && (
+                  <div style={{ display:"flex",gap:6,flexWrap:"wrap",justifyContent:"center" }}>
+                    {photos.map((p, i) => (
+                      <div key={`${p.name}-${i}`} style={{ display:"flex",flexDirection:"column",alignItems:"center",gap:4 }}>
+                        <img src={p.src} onClick={(ev)=>{ev.stopPropagation(); setActivePhotoIdx(i); setZoom(1); setPan({ x: 0, y: 0 });}}
+                          style={{ width:34,height:40,objectFit:"cover",borderRadius:6,cursor:"pointer",border:`1px solid ${i===activePhotoIdx?TH.blue:TH.border}` }}/>
+                        <button type="button" onClick={(ev)=>{ev.stopPropagation(); downloadPhoto(p, i);}}
+                          style={{ fontSize:10,color:TH.blue,background:"transparent",border:"none",cursor:"pointer",padding:0,textDecoration:"underline" }}>
+                          ↓
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <div style={{ fontSize:11,color:TH.muted }}>{`${photos.length}/10 photos`}</div>
+                <Btn sz="xs" v="ghost" disabled={photos.length >= 10} onClick={(ev)=>{ev.stopPropagation(); if (!busy && photos.length < 10) fileRef.current?.click();}}>Add Multiple Photos</Btn>
               </div>
             ):(
               <>
                 <div style={{ fontSize:40,marginBottom:10,opacity:.15 }}>📷</div>
-                <div style={{ fontSize:15,fontWeight:700,color:TH.text }}>Upload Employee Photo</div>
-                <div style={{ fontSize:12,color:TH.muted,marginTop:5 }}>ID · Passport · Selfie · Any clear photo</div>
-                <div style={{ fontSize:12,color:TH.blue,marginTop:8,fontWeight:600 }}>Claude Vision checks 12 biometric parameters</div>
+                <div style={{ fontSize:15,fontWeight:700,color:TH.text }}>Drop or click — JPG / PNG</div>
+                <div style={{ fontSize:11,color:TH.muted,marginTop:6,maxWidth:280,marginLeft:"auto",marginRight:"auto",lineHeight:1.45 }}>
+                  Raw face photo is normalized on the reader path through the gateway (see Suprema Visual Face workflow).
+                </div>
               </>
             )}
           </div>
 
-          {photo&&!busy&&<Btn full onClick={analyze} icon="🤖" loading={busy}>Analyze with Claude Vision</Btn>}
+          {activePhoto&&!busy&&(
+            <div style={{ display:"flex",flexDirection:"column",gap:6 }}>
+              <Btn full onClick={analyze} loading={busy}>Analyze Photo (Step 1)</Btn>
+              <div style={{ fontSize:11,color:TH.muted,lineHeight:1.45 }}>
+                Step 2 is in AI Analysis Result: click <b>Save &amp; push Visual Face to readers</b> to enroll on Suprema devices.
+              </div>
+            </div>
+          )}
 
           <Card style={{ marginTop:12,padding:12,background:TH.surface }}>
             <div style={{ fontSize:12,fontWeight:700,color:TH.amber,marginBottom:7 }}>💡 Best results</div>
-            {["Plain background","Even front lighting","Both eyes visible","No sunglasses","Neutral expression","Recent — within 12 months"].map(s=>(
+            {[
+              "File format: JPG or PNG",
+              "Photo size: 200 KB to 5 MB (recommended)",
+              "Minimum resolution: 600 x 600 px",
+              "Single frontal face, centered (no side angle)",
+              "Even front lighting, no heavy shadows",
+              "No sunglasses/mask; both eyes visible",
+              "Neutral expression, recent photo (within 12 months)"
+            ].map(s=>(
               <div key={s} style={{ fontSize:11,color:TH.muted,marginBottom:4,display:"flex",gap:7 }}><span style={{ color:TH.green }}>✓</span>{s}</div>
             ))}
           </Card>
@@ -3296,34 +5874,53 @@ function EnrollmentPage() {
         {/* Analysis result */}
         <Card>
           <div style={{ fontSize:14,fontWeight:700,color:TH.text,marginBottom:14 }}>AI Analysis Result</div>
-          {!result&&!busy&&<Empty icon="🤖" text="Upload and analyze a photo" sub="Claude Vision checks 12 parameters including liveness, depth, and anti-spoofing"/>}
-          {result&&(
+          {!result&&!busy&&<Empty icon="🤖" text="Upload and preview photo(s)"/>}
+          {currentResult&&(
             <div style={{ display:"flex",flexDirection:"column",gap:12 }}>
+              {Array.isArray(result?.allResults) && result.allResults.length > 1 && (
+                <Card style={{ padding:10,background:TH.surface }}>
+                  <div style={{ fontSize:12,color:TH.muted,marginBottom:8 }}>Analyzed {result.allResults.length} photos</div>
+                  <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:6 }}>
+                    {result.allResults.map((r, idx) => (
+                      <button key={`${r._photoIdx}-${idx}`} onClick={() => { setActivePhotoIdx(r._photoIdx || 0); setZoom(1); setPan({ x: 0, y: 0 }); }}
+                        style={{ border:`1px solid ${(r._photoIdx===activePhotoIdx)?TH.blue:TH.border}`,background:TH.card,color:TH.text,borderRadius:8,padding:"7px 8px",textAlign:"left",cursor:"pointer" }}>
+                        <div style={{ fontSize:11,fontWeight:700 }}>{`Photo ${idx + 1} · ${r.verdict || "N/A"}`}</div>
+                        <div style={{ fontSize:10,color:TH.muted }}>{`Q:${r.qualityScore||0} L:${r.livenessScore||0} D:${r.depthScore||0}`}</div>
+                      </button>
+                    ))}
+                  </div>
+                </Card>
+              )}
               {/* Verdict */}
-              <GlassCard color={VC[result.verdict]||TH.muted} style={{ padding:"14px 16px" }}>
-                <div style={{ fontSize:16,fontWeight:800,color:VC[result.verdict]||TH.muted,marginBottom:5,letterSpacing:"-.2px" }}>
-                  {result.verdict==="APPROVE"?"✓ APPROVED — Ready to enroll":result.verdict==="CONDITIONAL"?"⚠ CONDITIONAL — Enroll with caution":result.verdict==="FRAUD"?"🚨 FRAUD — Fake photo detected":"✗ REJECTED — Quality too low"}
+              <GlassCard color={VC[currentResult.verdict]||TH.muted} style={{ padding:"14px 16px" }}>
+                <div style={{ fontSize:16,fontWeight:800,color:VC[currentResult.verdict]||TH.muted,marginBottom:5,letterSpacing:"-.2px" }}>
+                  {currentResult.verdict==="APPROVE"?"✓ APPROVED — Ready to enroll":currentResult.verdict==="CONDITIONAL"?"⚠ CONDITIONAL — Enroll with caution":currentResult.verdict==="FRAUD"?"🚨 FRAUD — Fake photo detected":"✗ REJECTED — Quality too low"}
                 </div>
-                <div style={{ fontSize:13,color:TH.muted,lineHeight:1.65 }}>{result.recommendation||result.message}</div>
+                {confidencePct != null && (
+                  <div style={{ marginBottom:8 }}>
+                    <Badge color={confidenceColor} sm>{`Consensus Confidence ${confidencePct}%`}</Badge>
+                  </div>
+                )}
+                <div style={{ fontSize:13,color:TH.muted,lineHeight:1.65 }}>{currentResult.recommendation||currentResult.message}</div>
               </GlassCard>
 
               {/* Score bars */}
-              {["qualityScore","livenessScore","depthScore"].filter(k=>result[k]!=null).map(k=>(
-                <Progress key={k} value={result[k]} color={result[k]>=85?TH.green:result[k]>=65?TH.amber:TH.red}
+              {["qualityScore","livenessScore","depthScore"].filter(k=>currentResult[k]!=null).map(k=>(
+                <Progress key={k} value={currentResult[k]} color={currentResult[k]>=85?TH.green:currentResult[k]>=65?TH.amber:TH.red}
                   label={k==="qualityScore"?"Quality Score":k==="livenessScore"?"Liveness Score":"Depth Score"}/>
               ))}
 
               {/* Check grid */}
               <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:8 }}>
                 {[
-                  ["Real Human",    result.isRealHuman,       result.isRealHuman?"Confirmed":"Failed"],
-                  ["Anti-Spoof",    !result.isFakeDetected,   !result.isFakeDetected?"Clean":result.fakeType||"FAKE"],
-                  ["Liveness",      result.livenessScore>=70, result.livenessScore?`${result.livenessScore}%`:"—"],
-                  ["Face Angle",    result.angleAcceptable,   result.faceAngle||"—"],
-                  ["Lighting",      result.lighting==="good", result.lighting||"—"],
-                  ["Sharpness",     result.blur!=="blurry",   result.blur||"—"],
-                  ["Eyes",          result.eyesVisible,       result.eyesVisible?"Visible":"Hidden"],
-                  ["Face Centered", result.faceCentered,      result.faceCentered?"Yes":"Off-center"],
+                  ["Real Human",    currentResult.isRealHuman,       currentResult.isRealHuman?"Confirmed":"Failed"],
+                  ["Anti-Spoof",    !currentResult.isFakeDetected,   !currentResult.isFakeDetected?"Clean":currentResult.fakeType||"FAKE"],
+                  ["Liveness",      currentResult.livenessScore>=70, currentResult.livenessScore?`${currentResult.livenessScore}%`:"—"],
+                  ["Face Angle",    currentResult.angleAcceptable,   currentResult.faceAngle||"—"],
+                  ["Lighting",      currentResult.lighting==="good", currentResult.lighting||"—"],
+                  ["Sharpness",     currentResult.blur!=="blurry",   currentResult.blur||"—"],
+                  ["Eyes",          currentResult.eyesVisible,       currentResult.eyesVisible?"Visible":"Hidden"],
+                  ["Face Centered", currentResult.faceCentered,      currentResult.faceCentered?"Yes":"Off-center"],
                 ].map(([k,ok,v])=>(
                   <div key={k} style={{ padding:"9px 11px",background:TH.surface,borderRadius:9,border:`1px solid ${ok?TH.green+"30":TH.redDim}` }}>
                     <div style={{ fontSize:10,color:TH.muted,marginBottom:3,textTransform:"uppercase",letterSpacing:".4px" }}>{k}</div>
@@ -3332,10 +5929,33 @@ function EnrollmentPage() {
                 ))}
               </div>
 
-              {(result.verdict==="APPROVE"||result.verdict==="CONDITIONAL")
-                ? <Btn v="success" full loading={saving} onClick={doEnroll} icon="✅">Confirm & Enroll to All Devices</Btn>
-                : <Btn v="ghost" full onClick={()=>{setPhoto(null);setResult(null);}}>↺ Upload Different Photo</Btn>
-              }
+              {(currentResult.verdict==="APPROVE"||currentResult.verdict==="CONDITIONAL") ? (
+                <div style={{ display:"flex",flexDirection:"column",gap:8 }}>
+                  <Btn v="success" full loading={saving} onClick={doEnroll} icon="✅">
+                    Save &amp; push Visual Face to readers
+                  </Btn>
+                  {saving && (
+                    <Card style={{ padding:10,background:TH.surface }}>
+                      <Progress value={Math.max(0, Math.min(100, Number(enrollProgress?.pct || 0)))} color={TH.blue} label="Enrollment progress"/>
+                      <div style={{ fontSize:11,color:TH.muted,marginTop:6 }}>{enrollProgress?.label || "Processing…"}</div>
+                    </Card>
+                  )}
+                  <p style={{ fontSize:11,color:TH.muted,margin:0,lineHeight:1.45 }}>
+                    Saves the photo to this employee, then runs G-SDK <b>Normalize → Extract → Enroll</b> on configured readers (requires gateway + sidecar).
+                  </p>
+                </div>
+              ) : (
+                <div style={{ display:"flex",flexDirection:"column",gap:8 }}>
+                  <Btn v="amber" full loading={saving} onClick={doEnroll} icon="⚠">Save Anyway (Override AI)</Btn>
+                  {saving && (
+                    <Card style={{ padding:10,background:TH.surface }}>
+                      <Progress value={Math.max(0, Math.min(100, Number(enrollProgress?.pct || 0)))} color={TH.blue} label="Enrollment progress"/>
+                      <div style={{ fontSize:11,color:TH.muted,marginTop:6 }}>{enrollProgress?.label || "Processing…"}</div>
+                    </Card>
+                  )}
+                  <Btn v="ghost" full onClick={()=>{setPhotos([]);setActivePhotoIdx(0);setZoom(1);setPan({ x: 0, y: 0 });setResult(null);}}>↺ Upload Different Photo</Btn>
+                </div>
+              )}
             </div>
           )}
         </Card>
@@ -3390,7 +6010,7 @@ function FootprintsPage() {
               <div key={id} onClick={()=>{setSelId(id);setSelName(nm);}}
                 style={{ display:"flex",gap:9,alignItems:"center",padding:"9px 11px",background:on?TH.blueDim:TH.card,border:`1.5px solid ${on?TH.blue:TH.border}`,borderRadius:10,cursor:"pointer",transition:"all .12s" }}>
                 {personPhoto(item)
-                  ? <img src={personPhoto(item)} alt={nm} style={{ width:34,height:34,borderRadius:8,objectFit:"cover",border:`1px solid ${TH.border}` }}/>
+                  ? <img src={personPhoto(item)} alt={nm} style={{ width:56,height:56,borderRadius:8,objectFit:"cover",border:`1px solid ${TH.border}` }}/>
                   : <Avatar name={nm} size={34} color={on?TH.blue:TH.muted}/>}
                 <div style={{ flex:1,minWidth:0 }}>
                   <div style={{ fontSize:12,fontWeight:600,color:TH.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap" }}>{nm}</div>
@@ -3510,7 +6130,7 @@ function FootprintsPage() {
                             <CartesianGrid strokeDasharray="3 5" stroke={TH.grid}/>
                             <XAxis dataKey="hour" tick={{fill:TH.muted,fontSize:10}} interval={3}/>
                             <YAxis tick={{fill:TH.muted,fontSize:10}}/>
-                            <Tooltip contentStyle={TT_STYLE}/>
+                            <Tooltip contentStyle={TT_STYLE} itemStyle={TT_ITEM_STYLE} labelStyle={TT_LABEL_STYLE}/>
                             <Bar dataKey="count" name="Events" radius={[4,4,0,0]}>
                               {hourDist.map((_,i)=>{
                                 const max=Math.max(...hourDist.map(d=>d.count||0))||1;
@@ -3620,7 +6240,7 @@ function AIBehaviorProfile({ empId, type, name }) {
 /* ═══════════════════════════════════════════════════════════════════════
    VISITORS
 ═══════════════════════════════════════════════════════════════════════ */
-function VisitorsPage() {
+function VisitorsPage({ onNav, onEnroll }) {
   const { show } = useToast();
   const [filter, setFilter] = useState("all");
   const [page,   setPage]   = useState(1);
@@ -3629,7 +6249,97 @@ function VisitorsPage() {
   const [sel,    setSel]    = useState(null);
   const [fp,     setFp]     = useState([]);
   const [fpLoading, setFpLoading] = useState(false);
-  const [form,   setForm]   = useState({name:"",company:"",email:"",phone:"",host:"",purpose:"Meeting",scheduledFrom:"",scheduledTo:"",scheduledEntry:"",photoUrl:""});
+  const [form,   setForm]   = useState({
+    visitorName:"",
+    company:"",
+    visitorEmail:"",
+    passNumber:"",
+    employeePhotoUrl:"",
+    employeePhotoFileName:"",
+    employeePhotoData:"",
+    visitingDepartment:"",
+    employeeTag:"",
+    visitorMobileCountryCode:"+971",
+    visitorMobile:"",
+    startDate:"",
+    endDate:"",
+    visitTime:"",
+    visitingLocation:"",
+    visitingPersonName:"",
+    visitingPersonEmail:"",
+    purpose:"Meeting",
+    visitorPhotoUrl:"",
+    visitorPhotoFileName:"",
+    visitorPhotoData:""
+  });
+  const [touched, setTouched] = useState({});
+  const [attemptedAdd, setAttemptedAdd] = useState(false);
+  const markTouched = (k) => setTouched((p) => ({ ...p, [k]: true }));
+  const emailOk = (value = "") => /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/.test(String(value).trim());
+  const formatDateDMY = (value = "") => {
+    const digits = String(value).replace(/\D/g, "").slice(0, 8);
+    if (digits.length <= 2) return digits;
+    if (digits.length <= 4) return `${digits.slice(0, 2)}/${digits.slice(2)}`;
+    return `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(-2)}`;
+  };
+  const isoToDMY = (iso = "") => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(iso))) return "";
+    const [y, m, d] = iso.split("-");
+    return `${d}/${m}/${y.slice(-2)}`;
+  };
+  const dmyToISO = (dmy = "") => {
+    const m = String(dmy).trim().match(/^(\d{2})\/(\d{2})\/(\d{2}|\d{4})$/);
+    if (!m) return "";
+    const dd = Number(m[1]);
+    const mm = Number(m[2]);
+    const yyyy = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
+    if (!Number.isFinite(dd) || !Number.isFinite(mm) || !Number.isFinite(yyyy)) return "";
+    if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return "";
+    return `${String(yyyy).padStart(4, "0")}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+  };
+  const dateOk = (v) => Boolean(dmyToISO(v));
+  const timeOk = (v) => /^([01]\d|2[0-3]):[0-5]\d$/.test(String(v || "").trim());
+  const toDate = (v) => {
+    const m = String(v || "").trim().match(/^(\d{2})\/(\d{2})\/(\d{2}|\d{4})$/);
+    if (!m) return null;
+    const yyyy = m[3].length === 2 ? `20${m[3]}` : m[3];
+    return new Date(`${yyyy}-${m[2]}-${m[1]}T00:00:00`);
+  };
+  const formatVisitorNational = (cc, raw) =>
+    cc === "+971" ? formatUaeMobile(raw) : String(raw || "").replace(/\D/g, "").slice(0, 15);
+  const visitorMobileOk = (cc, national) => {
+    const n = String(national || "").trim();
+    if (!n) return false;
+    if (cc === "+971") return isUaeMobileNationalValid(n);
+    const d = n.replace(/\D/g, "");
+    return d.length >= 7 && d.length <= 15;
+  };
+  const onPhotoPick = (keyData, keyName) => async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!String(file.type || "").startsWith("image/")) {
+      show("Please select an image file", "warning");
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      show("Photo size must be under 10MB", "warning");
+      return;
+    }
+    try {
+      const src = await new Promise((resolve, reject) => {
+        const r = new FileReader();
+        r.onload = () => resolve(String(r.result || ""));
+        r.onerror = () => reject(new Error("Failed to read image"));
+        r.readAsDataURL(file);
+      });
+      setForm((p) => ({ ...p, [keyData]: src, [keyName]: file.name }));
+      markTouched(keyData);
+    } catch (err) {
+      show(err.message, "error");
+    } finally {
+      e.target.value = "";
+    }
+  };
   const PER = 15;
 
   const pp = { page, limit:PER, ...(filter!=="all"&&{status:filter}) };
@@ -3654,24 +6364,137 @@ function VisitorsPage() {
     return [v.name, v.company, v.host, v.purpose, v.email, v.phone].filter(Boolean).join(" ").toLowerCase().includes(q);
   });
   const emps     = eData?.employees||[];
+  const fieldErrors = useMemo(() => {
+    const err = {};
+    const req = [
+      ["visitorName", "Visitor Name is required"],
+      ["company", "Company is required"],
+      ["visitorEmail", "Visitor Email is required"],
+      ["passNumber", "Pass Number is required"],
+      ["visitingDepartment", "Visiting Department is required"],
+      ["employeeTag", "Employee Tag is required"],
+      ["visitorMobile", "Visitor Mobile Number is required"],
+      ["startDate", "Start Date is required"],
+      ["endDate", "End Date is required"],
+      ["visitTime", "Visiting Time is required"],
+      ["visitingLocation", "Visiting Location is required"],
+      ["visitingPersonName", "Visiting Person Name is required"],
+      ["visitingPersonEmail", "Visiting Person Email ID is required"],
+      ["purpose", "Purpose is required"],
+    ];
+    for (const [k, msg] of req) {
+      if (!String(form[k] || "").trim()) err[k] = msg;
+    }
+    if (!err.visitorEmail && !emailOk(form.visitorEmail)) err.visitorEmail = "Enter a valid email address";
+    if (!err.visitingPersonEmail && !emailOk(form.visitingPersonEmail)) err.visitingPersonEmail = "Enter a valid email address";
+    if (!String(form.visitorPhotoData || "").trim()) err.visitorPhotoData = "Visitor Photo is required";
+    if (!err.visitorMobile && !visitorMobileOk(form.visitorMobileCountryCode, form.visitorMobile)) {
+      err.visitorMobile =
+        form.visitorMobileCountryCode === "+971"
+          ? "UAE mobile: 9 digits starting with 5 (e.g. +971-50-186-9287 or 50-186-9287)"
+          : "Enter 7–15 digits (national number, no country code)";
+    }
+    if (!err.startDate && !dateOk(form.startDate)) err.startDate = "Use format dd/mm/yy";
+    if (!err.endDate && !dateOk(form.endDate)) err.endDate = "Use format dd/mm/yy";
+    if (!err.visitTime && !timeOk(form.visitTime)) err.visitTime = "Use HH:MM (24h)";
+    const from = toDate(form.startDate);
+    const to = toDate(form.endDate);
+    if (!err.startDate && !err.endDate && from && to && to < from) {
+      err.endDate = "End Date cannot be earlier than Start Date";
+    }
+    return err;
+  }, [form]);
+  const hasFormErrors = Object.keys(fieldErrors).length > 0;
+  const showFieldError = (k) => (attemptedAdd || touched[k]) ? fieldErrors[k] : "";
 
   const checkin  = async id=>{ try{await api.visitorCheckin(id);show("Checked in","success");reload();}catch(e){show(e.message,"error");} };
   const checkout = async id=>{ try{await api.visitorCheckout(id);show("Checked out","success");reload();}catch(e){show(e.message,"error");} };
-  const doAdd    = async()=>{
+  const doAdd = async (enrollAfter = false) => {
+    setAttemptedAdd(true);
+    if (hasFormErrors) {
+      show("Please fix highlighted fields before registering visitor.", "warning");
+      return;
+    }
     try{
       const payload = {
-        ...form,
-        scheduledEntry: form.scheduledFrom || form.scheduledEntry || ""
+        name: form.visitorName,
+        company: form.company,
+        email: form.visitorEmail,
+        phone: `${form.visitorMobileCountryCode} ${form.visitorMobile}`.trim(),
+        host: form.visitingPersonName,
+        hostEmail: form.visitingPersonEmail,
+        purpose: form.purpose,
+        passNumber: form.passNumber,
+        employeePhotoUrl: form.employeePhotoData || "",
+        employeePhotoData: form.employeePhotoData || "",
+        visitingDepartment: form.visitingDepartment,
+        employeeTag: form.employeeTag,
+        visitingLocation: form.visitingLocation,
+        scheduledFrom: form.startDate,
+        scheduledTo: form.endDate,
+        visitTime: form.visitTime,
+        scheduledEntry: form.startDate,
+        photoUrl: form.visitorPhotoData || "",
+        photo: form.visitorPhotoData || "",
+        visitorPhotoUrl: form.visitorPhotoData || "",
+        visitorPhotoData: form.visitorPhotoData || "",
+        employeePhotoFileName: form.employeePhotoFileName || "",
+        visitorPhotoFileName: form.visitorPhotoFileName || ""
       };
       const created = await api.visitorCreate(payload);
+      if (enrollAfter) {
+        const enrollEmp = await api.empCreate({
+          employeeId: form.passNumber,
+          employeeTag: form.employeeTag,
+          cardId: "",
+          name: form.visitorName,
+          designation: "Visitor",
+          department: form.visitingDepartment,
+          division: form.visitingLocation,
+          accessLevel: "Visitor Access",
+          cardholderStatus: "Active",
+          shiftSchedule: "Visitor",
+          passIssueDate: form.startDate,
+          passExpiryDate: form.endDate,
+          email: form.visitorEmail,
+          phone: `${form.visitorMobileCountryCode} ${form.visitorMobile}`.trim(),
+          lineManager: form.visitingPersonName,
+          lineManagerEmail: form.visitingPersonEmail,
+          authMode: "Face Only",
+          status: "active",
+          enrolled: false,
+          photo: form.visitorPhotoData || "",
+          photoUrl: form.visitorPhotoData || "",
+          sourceVisitorId: created?._id || ""
+        });
+        show("Visitor registered. Opening Face Enrollment...", "success");
+        setAdd(false);
+        setTouched({});
+        setAttemptedAdd(false);
+        reload();
+        if (enrollEmp?._id) {
+          onEnroll?.(enrollEmp);
+          return;
+        }
+      }
+      const diskMsg = created?.qrLocalStorage?.relativeDir
+        ? ` QR saved on server: data/visitor-qr-codes/${created.qrLocalStorage.relativeDir}/ (qr.png + contact.json).`
+        : "";
       const mailMsg = created?.email?.emailSent
-        ? " QR generated and email sent."
-        : " QR generated. Configure SMTP to send email automatically.";
-      show(`Visitor registered.${mailMsg}`,"success");
+        ? " Email sent."
+        : " Email optional — SMTP not configured or skipped.";
+      show(`Visitor registered.${diskMsg}${mailMsg}`,"success");
       setAdd(false);
+      setTouched({});
+      setAttemptedAdd(false);
       reload();
     }catch(e){show(e.message,"error");}
   };
+  useEffect(() => {
+    if (add) return;
+    setTouched({});
+    setAttemptedAdd(false);
+  }, [add]);
   const openFp = async v => {
     setSel(v);
     setFp([]);
@@ -3710,7 +6533,7 @@ function VisitorsPage() {
           onRow={r=>openFp(r.v)}
           rows={shown.map(v=>({ key:v._id, v, cells:[
             visitorPhoto(v)
-              ? <img src={visitorPhoto(v)} alt={v.name||"visitor"} style={{ width:34,height:34,borderRadius:8,objectFit:"cover",border:`1px solid ${TH.border}` }}/>
+              ? <img src={visitorPhoto(v)} alt={v.name||"visitor"} style={{ width:56,height:56,borderRadius:8,objectFit:"cover",border:`1px solid ${TH.border}` }}/>
               : <Avatar name={v.name||"?"} size={30} color={TH.blue}/>,
             <div style={{ fontWeight:600 }}>{v.name}</div>,
             v.company||"—", v.host||"—", v.purpose||"—",
@@ -3757,17 +6580,125 @@ function VisitorsPage() {
           </Card>
         )}
       </Modal>}
-      {add&&<Modal title="Register Visitor" onClose={()=>setAdd(false)} footer={<div style={{ display:"flex",gap:8,justifyContent:"flex-end" }}><Btn v="ghost" onClick={()=>setAdd(false)}>Cancel</Btn><Btn onClick={doAdd} disabled={!form.name}>Register</Btn></div>}>
+      {add&&<Modal title="Register Visitor" onClose={()=>setAdd(false)} footer={<div style={{ display:"flex",gap:8,justifyContent:"flex-end",flexWrap:"wrap",alignItems:"center" }}><Btn v="ghost" onClick={()=>setAdd(false)}>Cancel</Btn><Btn v="secondary" onClick={()=>doAdd(true)}>Register + Enroll Face</Btn><Btn onClick={()=>doAdd(false)}>Register</Btn></div>}>
         <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:14 }}>
-          <Field label="Full Name" required><Input value={form.name} onChange={e=>setForm(p=>({...p,name:e.target.value}))} placeholder="Full name"/></Field>
-          <Field label="Company"><Input value={form.company} onChange={e=>setForm(p=>({...p,company:e.target.value}))} placeholder="Company"/></Field>
-          <Field label="Email"><Input value={form.email} onChange={e=>setForm(p=>({...p,email:e.target.value}))} type="email" placeholder="email@company.com"/></Field>
-          <Field label="Phone"><Input value={form.phone} onChange={e=>setForm(p=>({...p,phone:e.target.value}))} placeholder="+1-555-0000"/></Field>
-          <Field label="Photo URL"><Input value={form.photoUrl} onChange={e=>setForm(p=>({...p,photoUrl:e.target.value}))} placeholder="https://.../visitor-photo.jpg"/></Field>
-          <Field label="Host Employee"><Sel value={form.host} onChange={e=>setForm(p=>({...p,host:e.target.value}))} options={[{value:"",label:"Select host…"},...emps.map(e=>({value:e.name,label:e.name}))]}/></Field>
-          <Field label="Purpose"><Sel value={form.purpose} onChange={e=>setForm(p=>({...p,purpose:e.target.value}))} options={["Meeting","Interview","Delivery","Maintenance","Audit","Demo","Inspection"].map(x=>({value:x,label:x}))}/></Field>
-          <Field label="From Date" hint="dd/mm/yy"><Input value={form.scheduledFrom} onChange={e=>setForm(p=>({...p,scheduledFrom:e.target.value}))} placeholder="dd/mm/yy" pattern="\d{2}/\d{2}/\d{2}"/></Field>
-          <Field label="To Date" hint="dd/mm/yy"><Input value={form.scheduledTo} onChange={e=>setForm(p=>({...p,scheduledTo:e.target.value}))} placeholder="dd/mm/yy" pattern="\d{2}/\d{2}/\d{2}"/></Field>
+          <Field label="Visitor Name" required error={showFieldError("visitorName")}><Input value={form.visitorName} onChange={e=>setForm(p=>({...p,visitorName:e.target.value}))} onBlur={()=>markTouched("visitorName")} placeholder="Visitor full name" style={showFieldError("visitorName") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Company" error={showFieldError("company")}><Input value={form.company} onChange={e=>setForm(p=>({...p,company:e.target.value}))} onBlur={()=>markTouched("company")} placeholder="Company" style={showFieldError("company") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Pass Number" error={showFieldError("passNumber")}><Input value={form.passNumber} onChange={e=>setForm(p=>({...p,passNumber:e.target.value}))} onBlur={()=>markTouched("passNumber")} placeholder="PASS-00001" style={showFieldError("passNumber") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Employee Tag" error={showFieldError("employeeTag")}><Input value={form.employeeTag} onChange={e=>setForm(p=>({...p,employeeTag:e.target.value}))} onBlur={()=>markTouched("employeeTag")} placeholder="Employee tag" style={showFieldError("employeeTag") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Visiting Department" error={showFieldError("visitingDepartment")}><Input value={form.visitingDepartment} onChange={e=>setForm(p=>({...p,visitingDepartment:e.target.value}))} onBlur={()=>markTouched("visitingDepartment")} placeholder="Department" style={showFieldError("visitingDepartment") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Visiting Location" error={showFieldError("visitingLocation")}><Input value={form.visitingLocation} onChange={e=>setForm(p=>({...p,visitingLocation:e.target.value}))} onBlur={()=>markTouched("visitingLocation")} placeholder="Location" style={showFieldError("visitingLocation") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Visiting Person Name" error={showFieldError("visitingPersonName")}><Input value={form.visitingPersonName} onChange={e=>setForm(p=>({...p,visitingPersonName:e.target.value}))} onBlur={()=>markTouched("visitingPersonName")} placeholder="Employee name to visit" style={showFieldError("visitingPersonName") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Visiting Person Email ID" error={showFieldError("visitingPersonEmail")}><Input value={form.visitingPersonEmail} onChange={e=>setForm(p=>({...p,visitingPersonEmail:e.target.value}))} onBlur={()=>markTouched("visitingPersonEmail")} type="email" placeholder="person@company.com" style={showFieldError("visitingPersonEmail") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Visitor Email" error={showFieldError("visitorEmail")}><Input value={form.visitorEmail} onChange={e=>setForm(p=>({...p,visitorEmail:e.target.value}))} onBlur={()=>markTouched("visitorEmail")} type="email" placeholder="visitor@company.com" style={showFieldError("visitorEmail") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Visitor Mobile Number" error={showFieldError("visitorMobile")}>
+            <div style={{ display:"grid",gridTemplateColumns:"minmax(148px,44%) 1fr",gap:8,alignItems:"stretch" }}>
+              <Sel
+                value={form.visitorMobileCountryCode}
+                onChange={(e) => {
+                  const cc = e.target.value;
+                  setForm((p) => ({
+                    ...p,
+                    visitorMobileCountryCode: cc,
+                    visitorMobile:
+                      cc === "+971"
+                        ? formatUaeMobile(p.visitorMobile)
+                        : String(p.visitorMobile || "").replace(/\D/g, "").slice(0, 15),
+                  }));
+                }}
+                onBlur={() => markTouched("visitorMobileCountryCode")}
+                style={{
+                  fontSize: 12,
+                  ...(showFieldError("visitorMobile") ? { borderColor: TH.red } : {}),
+                }}
+                options={COUNTRY_DIAL_OPTIONS}
+              />
+              <Input
+                value={form.visitorMobile}
+                onChange={(e) =>
+                  setForm((p) => ({
+                    ...p,
+                    visitorMobile: formatVisitorNational(p.visitorMobileCountryCode, e.target.value),
+                  }))
+                }
+                onBlur={() => markTouched("visitorMobile")}
+                placeholder={form.visitorMobileCountryCode === "+971" ? "50-186-9287 or paste +971-50-186-9287" : "National number only"}
+                style={showFieldError("visitorMobile") ? { borderColor: TH.red } : {}}
+              />
+            </div>
+          </Field>
+          <Field label="Start Date" hint={!showFieldError("startDate") ? "Type dd/mm/yy or use calendar" : ""} error={showFieldError("startDate")}>
+            <div style={{ display:"grid",gridTemplateColumns:"1fr 46px",gap:8 }}>
+              <Input
+                value={form.startDate}
+                onChange={(e) => setForm((p) => ({ ...p, startDate: formatDateDMY(e.target.value) }))}
+                onBlur={() => markTouched("startDate")}
+                placeholder="dd/mm/yy"
+                pattern="\d{2}/\d{2}/\d{2}"
+                style={showFieldError("startDate") ? { borderColor: TH.red } : {}}
+              />
+              <input
+                type="date"
+                value={dmyToISO(form.startDate)}
+                onChange={(e) => setForm((p) => ({ ...p, startDate: isoToDMY(e.target.value) }))}
+                onBlur={() => markTouched("startDate")}
+                title="Calendar"
+                style={{
+                  width: "100%",
+                  padding: "9px 8px",
+                  borderRadius: 8,
+                  fontSize: 13,
+                  background: TH.card,
+                  border: `1px solid ${showFieldError("startDate") ? TH.red : TH.border}`,
+                  color: TH.text,
+                  outline: "none",
+                  cursor: "pointer",
+                }}
+              />
+            </div>
+          </Field>
+          <Field label="End Date" hint={!showFieldError("endDate") ? "Type dd/mm/yy or use calendar" : ""} error={showFieldError("endDate")}>
+            <div style={{ display:"grid",gridTemplateColumns:"1fr 46px",gap:8 }}>
+              <Input
+                value={form.endDate}
+                onChange={(e) => setForm((p) => ({ ...p, endDate: formatDateDMY(e.target.value) }))}
+                onBlur={() => markTouched("endDate")}
+                placeholder="dd/mm/yy"
+                pattern="\d{2}/\d{2}/\d{2}"
+                style={showFieldError("endDate") ? { borderColor: TH.red } : {}}
+              />
+              <input
+                type="date"
+                value={dmyToISO(form.endDate)}
+                onChange={(e) => setForm((p) => ({ ...p, endDate: isoToDMY(e.target.value) }))}
+                onBlur={() => markTouched("endDate")}
+                title="Calendar"
+                style={{
+                  width: "100%",
+                  padding: "9px 8px",
+                  borderRadius: 8,
+                  fontSize: 13,
+                  background: TH.card,
+                  border: `1px solid ${showFieldError("endDate") ? TH.red : TH.border}`,
+                  color: TH.text,
+                  outline: "none",
+                  cursor: "pointer",
+                }}
+              />
+            </div>
+          </Field>
+          <Field label="Visiting Time" hint={!showFieldError("visitTime") ? "HH:MM (24h)" : ""} error={showFieldError("visitTime")}><Input value={form.visitTime} onChange={e=>setForm(p=>({...p,visitTime:e.target.value}))} onBlur={()=>markTouched("visitTime")} placeholder="14:30" style={showFieldError("visitTime") ? { borderColor:TH.red } : {}}/></Field>
+          <Field label="Purpose" error={showFieldError("purpose")}><Sel value={form.purpose} onChange={e=>setForm(p=>({...p,purpose:e.target.value}))} onBlur={()=>markTouched("purpose")} style={showFieldError("purpose") ? { borderColor:TH.red } : {}} options={["Meeting","Interview","Delivery","Maintenance","Audit","Demo","Inspection"].map(x=>({value:x,label:x}))}/></Field>
+          <Field label="Employee Photo Upload (Optional)">
+            <Input type="file" accept="image/*" onChange={onPhotoPick("employeePhotoData","employeePhotoFileName")} />
+            {form.employeePhotoFileName && <div style={{ marginTop:6,fontSize:11,color:TH.muted }}>{form.employeePhotoFileName}</div>}
+            {form.employeePhotoData && <img src={form.employeePhotoData} alt="Employee upload" style={{ marginTop:8,width:64,height:64,borderRadius:8,objectFit:"cover",border:`1px solid ${TH.border}` }}/>}
+          </Field>
+          <Field label="Visitor Photo Upload" error={showFieldError("visitorPhotoData")}>
+            <Input type="file" accept="image/*" onChange={onPhotoPick("visitorPhotoData","visitorPhotoFileName")} style={showFieldError("visitorPhotoData") ? { borderColor:TH.red } : {}}/>
+            {form.visitorPhotoFileName && <div style={{ marginTop:6,fontSize:11,color:TH.muted }}>{form.visitorPhotoFileName}</div>}
+            {form.visitorPhotoData && <img src={form.visitorPhotoData} alt="Visitor upload" style={{ marginTop:8,width:64,height:64,borderRadius:8,objectFit:"cover",border:`1px solid ${TH.border}` }}/>}
+          </Field>
         </div>
       </Modal>}
     </div>
@@ -3847,7 +6778,17 @@ function SyncPage() {
 
   const doOne = async id=>{
     setSyncing(id);
-    try{await api.deviceSync(id);show("Sync done","success");reload();}
+    try{
+      const r = await api.deviceSync(id);
+      const inserted = Number(r?.sync?.inserted || 0);
+      if (r?.sidecar && !r.sidecar.ok) {
+        show(`Device reachable but GSDK link failed: ${r.sidecar.error || "Unknown error"}`, "warning");
+      } else {
+        show(inserted > 0 ? `Sync done (${inserted} logs)` : "Sync done","success");
+      }
+      window.dispatchEvent(new Event("acs:sync-complete"));
+      reload();
+    }
     catch(e){show(e.message,"error");}
     finally{setSyncing(null);}
   };
@@ -3941,7 +6882,7 @@ function CredentialsPage() {
                   {modes.map(m=>(
                     <Card key={m.hex} pad={16}>
                       <div style={{ display:"flex",gap:12,alignItems:"flex-start",marginBottom:10 }}>
-                        <div style={{ width:46,height:46,borderRadius:11,background:`${tc(tier)}16`,border:`1px solid ${tc(tier)}25`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:22,flexShrink:0 }}>{m.icon}</div>
+                        <div className="icon-chip-lg" style={{ background:`linear-gradient(180deg, ${tc(tier)}32, ${tc(tier)}14)`,border:`1px solid ${tc(tier)}66`,boxShadow:`inset 0 1px 0 rgba(255,255,255,.14), 0 8px 16px ${tc(tier)}30`,flexShrink:0 }}>{m.icon}</div>
                         <div style={{ flex:1 }}>
                           <div style={{ fontSize:14,fontWeight:700,color:TH.text,marginBottom:3 }}>{m.label}</div>
                           <div style={{ fontSize:12,color:TH.muted,lineHeight:1.5 }}>{m.desc}</div>
@@ -4038,6 +6979,27 @@ function ExportPage() {
   const [filter,   setFilter]   = useState("all");
   const [zone,     setZone]     = useState("all");
   const [exporting,setEx]       = useState(null);
+  const formatDateDMY = (value = "") => {
+    const digits = String(value).replace(/\D/g, "").slice(0, 8);
+    if (digits.length <= 2) return digits;
+    if (digits.length <= 4) return `${digits.slice(0, 2)}/${digits.slice(2)}`;
+    return `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(-2)}`;
+  };
+  const dmyToISO = (dmy = "") => {
+    const m = String(dmy).trim().match(/^(\d{2})\/(\d{2})\/(\d{2}|\d{4})$/);
+    if (!m) return "";
+    const dd = Number(m[1]);
+    const mm = Number(m[2]);
+    const yyyy = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
+    if (!Number.isFinite(dd) || !Number.isFinite(mm) || !Number.isFinite(yyyy)) return "";
+    if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return "";
+    return `${String(yyyy).padStart(4, "0")}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
+  };
+  const isoToDMY = (iso = "") => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(iso))) return "";
+    const [y, mm, dd] = iso.split("-");
+    return `${dd}/${mm}/${y.slice(-2)}`;
+  };
   const ALL_COLS = ["timestamp","employeeName","employeeId","department","zone","building","device","authMode","accessGranted","confidence","processingMs","temperature","direction","date"];
   const zoneOptions = useMemo(() => {
     const rows = Array.isArray(zData) ? zData : [];
@@ -4046,12 +7008,29 @@ function ExportPage() {
       .filter(Boolean)
       .map((name) => ({ value:name, label:name }))];
   }, [zData]);
+  const setRangeDays = (days) => {
+    const end = new Date();
+    const start = new Date();
+    start.setDate(end.getDate() - Math.max(0, days - 1));
+    const iso = (d) => d.toISOString().slice(0, 10);
+    setDateFrom(isoToDMY(iso(start)));
+    setDateTo(isoToDMY(iso(end)));
+  };
 
   const doExport = async fmt => {
     if (!cols.length) { show("Select at least one column","warning"); return; }
     setEx(fmt);
     try {
-      const res = await api.exportData({ format:fmt, columns:cols, filters:{ dateFrom, dateTo, granted:filter!=="all"?filter==="granted":undefined, zone:zone!=="all"?zone:undefined } });
+      const res = await api.exportData({
+        format:fmt,
+        columns:cols,
+        filters:{
+          dateFrom: dmyToISO(dateFrom) || undefined,
+          dateTo: dmyToISO(dateTo) || undefined,
+          granted:filter!=="all"?filter==="granted":undefined,
+          zone:zone!=="all"?zone:undefined
+        }
+      });
       await saveDownloadResponse(res, `export-${fmt}`);
       show(`${fmt.toUpperCase()} downloaded`,"success");
     } catch(e) { show(e.message,"error"); }
@@ -4067,14 +7046,61 @@ function ExportPage() {
           <Card>
             <div style={{ fontSize:14, fontWeight:700, color:TH.text, marginBottom:14 }}>Filters</div>
             <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:12 }}>
-              <Field label="From Date"><Input value={dateFrom} onChange={e=>setDateFrom(e.target.value)} type="date"/></Field>
-              <Field label="To Date"><Input value={dateTo} onChange={e=>setDateTo(e.target.value)} type="date"/></Field>
+              <Field label="From Date (dd/mm/yy)">
+                <Input value={dateFrom} onChange={e=>setDateFrom(formatDateDMY(e.target.value))} placeholder="dd/mm/yy"/>
+              </Field>
+              <Field label="To Date (dd/mm/yy)">
+                <Input value={dateTo} onChange={e=>setDateTo(formatDateDMY(e.target.value))} placeholder="dd/mm/yy"/>
+              </Field>
               <Field label="Access Result">
-                <Sel value={filter} onChange={e=>setFilter(e.target.value)} options={[{value:"all",label:"All"},{value:"granted",label:"Granted Only"},{value:"denied",label:"Denied Only"}]}/>
+                <div style={{ display:"flex",border:`1px solid ${TH.border}`,borderRadius:9,overflow:"hidden" }}>
+                  {[["all","All"],["granted","Granted"],["denied","Denied"]].map(([v,l])=>(
+                    <button
+                      key={v}
+                      onClick={()=>setFilter(v)}
+                      style={{
+                        padding:"7px 13px",
+                        fontSize:12,
+                        fontWeight:600,
+                        background:filter===v?TH.blue:"transparent",
+                        color:filter===v?"#fff":TH.muted,
+                        border:"none",
+                        cursor:"pointer"
+                      }}
+                    >
+                      {l}
+                    </button>
+                  ))}
+                </div>
               </Field>
               <Field label="Zone">
-                <Sel value={zone} onChange={e=>setZone(e.target.value)} options={zoneOptions}/>
+                <div style={{ display:"flex",gap:6,flexWrap:"wrap",maxHeight:88,overflow:"auto",padding:2 }}>
+                  {zoneOptions.map((z) => (
+                    <button
+                      key={z.value}
+                      onClick={()=>setZone(z.value)}
+                      style={{
+                        padding:"5px 10px",
+                        borderRadius:999,
+                        fontSize:12,
+                        fontWeight:600,
+                        border:`1px solid ${zone===z.value?TH.blue:TH.border}`,
+                        background:zone===z.value?TH.blueDim:TH.surface,
+                        color:zone===z.value?TH.blue:TH.muted,
+                        cursor:"pointer"
+                      }}
+                    >
+                      {z.label}
+                    </button>
+                  ))}
+                </div>
               </Field>
+            </div>
+            <div style={{ display:"flex",gap:8,flexWrap:"wrap",marginTop:10 }}>
+              <Btn v="ghost" sz="xs" onClick={()=>setRangeDays(1)}>Today</Btn>
+              <Btn v="ghost" sz="xs" onClick={()=>setRangeDays(7)}>Last 7 Days</Btn>
+              <Btn v="ghost" sz="xs" onClick={()=>setRangeDays(30)}>Last 30 Days</Btn>
+              <Btn v="ghost" sz="xs" onClick={()=>{setDateFrom("");setDateTo("");}}>Clear Dates</Btn>
             </div>
           </Card>
           <Card>
@@ -4105,7 +7131,7 @@ function ExportPage() {
           ].map(f=>(
             <GlassCard key={f.fmt} color={f.color} style={{ padding:"16px" }}>
               <div style={{ display:"flex", gap:12, alignItems:"flex-start", marginBottom:14 }}>
-                <div style={{ width:44, height:44, borderRadius:10, background:`${f.color}18`, display:"flex", alignItems:"center", justifyContent:"center", fontSize:22, flexShrink:0 }}>{f.icon}</div>
+                <div className="icon-chip-lg" style={{ background:`linear-gradient(180deg, ${f.color}34, ${f.color}16)`, border:`1px solid ${f.color}66`, boxShadow:`inset 0 1px 0 rgba(255,255,255,.14), 0 8px 16px ${f.color}30`, fontSize:18, flexShrink:0 }}>{f.icon}</div>
                 <div style={{ flex:1 }}>
                   <div style={{ fontSize:14, fontWeight:700, color:TH.text, marginBottom:3 }}>{f.title}</div>
                   <div style={{ fontSize:12, color:TH.muted, marginBottom:3 }}>{f.desc}</div>
@@ -4260,7 +7286,7 @@ function ThreatIntelPage() {
                   <CartesianGrid strokeDasharray="3 5" stroke={TH.grid}/>
                   <XAxis dataKey="date" tick={{fill:TH.muted,fontSize:10}}/>
                   <YAxis domain={[0,100]} tick={{fill:TH.muted,fontSize:10}}/>
-                  <Tooltip contentStyle={TT_STYLE}/>
+                  <Tooltip contentStyle={TT_STYLE} itemStyle={TT_ITEM_STYLE} labelStyle={TT_LABEL_STYLE}/>
                   <Area type="monotone" dataKey="score" name="Risk Score" stroke={TH.amber} strokeWidth={2.5} fill="url(#riskGrad)"/>
                 </AreaChart>
               </ResponsiveContainer>
@@ -4275,7 +7301,7 @@ function ThreatIntelPage() {
           {DETECTORS.map((d,i)=>(
             <Card key={i} pad={14}>
               <div style={{ display:"flex",gap:10,alignItems:"center" }}>
-                <div style={{ width:40,height:40,borderRadius:10,background:TH.blueDim,border:`1px solid ${TH.blue}20`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:18,flexShrink:0 }}>{d.icon}</div>
+                <div className="icon-chip-lg" style={{ width:40,height:40,borderRadius:10,background:`linear-gradient(180deg, ${TH.blue}30, ${TH.blue}12)`,border:`1px solid ${TH.blue}55`,boxShadow:`inset 0 1px 0 rgba(255,255,255,.14), 0 8px 16px ${TH.blueGlow}`,fontSize:16,flexShrink:0 }}>{d.icon}</div>
                 <div style={{ flex:1,minWidth:0 }}>
                   <div style={{ fontSize:13,fontWeight:600,color:TH.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap" }}>{d.label}</div>
                   <div style={{ fontSize:11,color:TH.muted,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap" }}>{d.desc}</div>
@@ -4390,7 +7416,7 @@ function AIPage() {
 
   return (
     <div style={{ display:"flex", flexDirection:"column", height:"100%", overflow:"hidden" }}>
-      <PageHeader title="ARIA AI Assistant" sub="Ollama-powered intelligence — live access to your ACS data"/>
+      <PageHeader title="ARIA AI Assistant"/>
 
       {/* Status bar */}
       <Card pad={12} style={{ marginBottom:14, flexShrink:0 }}>
@@ -4471,8 +7497,16 @@ function AIPage() {
 function AIInsightsPage() {
   const [tab, setTab] = useState("insights");
   const { data:insights,   loading:iLoad, reload } = useFetch(()=>api.aiInsights(),[],null);
-  const { data:anomalies,  loading:aLoad }          = useFetch(()=>api.aiAnomalyReport(),[],null);
-  const { data:predictive, loading:pLoad }          = useFetch(()=>api.aiPredictive(),[],null);
+  const { data:anomalies,  loading:aLoad, reload:reloadAnomalies } = useFetch(()=>api.aiAnomalyReport(),[],null);
+  const { data:predictive, loading:pLoad, reload:reloadPredictive } = useFetch(()=>api.aiPredictive(),[],null);
+  useEffect(() => {
+    const iv = setInterval(() => {
+      reload();
+      reloadAnomalies();
+      reloadPredictive();
+    }, 15 * 60 * 1000);
+    return () => clearInterval(iv);
+  }, [reload, reloadAnomalies, reloadPredictive]);
 
   return (
     <div>
@@ -4590,6 +7624,18 @@ function ReportsPage() {
     rangeTo: "",
     sendTime: "09:00"
   });
+  const formatDateDMY = (value = "") => {
+    const digits = String(value).replace(/\D/g, "").slice(0, 8);
+    if (digits.length <= 2) return digits;
+    if (digits.length <= 4) return `${digits.slice(0, 2)}/${digits.slice(2)}`;
+    return `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(-2)}`;
+  };
+  const toDMY = (iso = "") => {
+    const s = String(iso || "").trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+    const [y, m, d] = s.split("-");
+    return `${d}/${m}/${y.slice(-2)}`;
+  };
   const toIsoDate = (v) => {
     const s = String(v || "").trim();
     if (!s) return "";
@@ -4817,7 +7863,7 @@ function ReportsPage() {
                         <CartesianGrid strokeDasharray="3 5" stroke={TH.grid}/>
                         <XAxis dataKey="date" tick={{fill:TH.muted,fontSize:10}}/>
                         <YAxis tick={{fill:TH.muted,fontSize:10}}/>
-                        <Tooltip contentStyle={TT_STYLE}/>
+                        <Tooltip contentStyle={TT_STYLE} itemStyle={TT_ITEM_STYLE} labelStyle={TT_LABEL_STYLE}/>
                         <Line type="monotone" dataKey="granted" name="Granted" stroke={TH.green} strokeWidth={2} dot={false}/>
                         <Line type="monotone" dataKey="denied"  name="Denied"  stroke={TH.red}   strokeWidth={2} dot={false}/>
                       </LineChart>
@@ -4833,7 +7879,7 @@ function ReportsPage() {
                           <CartesianGrid strokeDasharray="3 5" stroke={TH.grid}/>
                           <XAxis type="number" tick={{fill:TH.muted,fontSize:10}}/>
                           <YAxis type="category" dataKey="zone" tick={{fill:TH.muted,fontSize:10}} width={84}/>
-                          <Tooltip contentStyle={TT_STYLE}/>
+                          <Tooltip contentStyle={TT_STYLE} itemStyle={TT_ITEM_STYLE} labelStyle={TT_LABEL_STYLE}/>
                           <Bar dataKey="count" fill={TH.blue} radius={[0,4,4,0]}/>
                         </BarChart>
                       </ResponsiveContainer>
@@ -4876,10 +7922,18 @@ function ReportsPage() {
           <div style={{ display:"flex",flexDirection:"column",gap:12 }}>
             <Card>
               <div style={{ display:"flex",gap:8,alignItems:"center",flexWrap:"wrap" }}>
-                <Input type="date" value={toIsoDate(attFrom)||attFrom} onChange={e=>{setAttFrom(e.target.value);setAttQuickRange("custom");}} style={{ width:170 }}/>
-                <Input type="date" value={toIsoDate(attTo)||attTo} onChange={e=>{setAttTo(e.target.value);setAttQuickRange("custom");}} style={{ width:170 }}/>
-                <Sel value={attQuickRange} onChange={e=>setQuickRange(e.target.value)} style={{ width:130 }} options={[{value:"custom",label:"Custom"},{value:"today",label:"Today"},{value:"week",label:"This Week"},{value:"month",label:"This Month"}]}/>
-                <Sel value={attSearchMode} onChange={e=>setAttSearchMode(e.target.value)} style={{ width:160 }} options={[{value:"person",label:"Pass Number"},{value:"name",label:"Name"},{value:"company",label:"Company"},{value:"department",label:"Department"}]}/>
+                <Input value={toDMY(attFrom)} onChange={e=>{setAttFrom(formatDateDMY(e.target.value));setAttQuickRange("custom");}} placeholder="dd/mm/yy" style={{ width:170 }}/>
+                <Input value={toDMY(attTo)} onChange={e=>{setAttTo(formatDateDMY(e.target.value));setAttQuickRange("custom");}} placeholder="dd/mm/yy" style={{ width:170 }}/>
+                <div style={{ display:"flex",border:`1px solid ${TH.border}`,borderRadius:9,overflow:"hidden" }}>
+                  {[["custom","Custom"],["today","Today"],["week","This Week"],["month","This Month"]].map(([v,l])=>(
+                    <button key={v} onClick={()=>setQuickRange(v)} style={{ padding:"7px 10px",fontSize:12,fontWeight:600,background:attQuickRange===v?TH.blue:"transparent",color:attQuickRange===v?"#fff":TH.muted,border:"none",cursor:"pointer",whiteSpace:"nowrap" }}>{l}</button>
+                  ))}
+                </div>
+                <div style={{ display:"flex",border:`1px solid ${TH.border}`,borderRadius:9,overflow:"hidden" }}>
+                  {[["person","Pass Number"],["name","Name"],["company","Company"],["department","Department"]].map(([v,l])=>(
+                    <button key={v} onClick={()=>setAttSearchMode(v)} style={{ padding:"7px 10px",fontSize:12,fontWeight:600,background:attSearchMode===v?TH.blue:"transparent",color:attSearchMode===v?"#fff":TH.muted,border:"none",cursor:"pointer",whiteSpace:"nowrap" }}>{l}</button>
+                  ))}
+                </div>
                 <div style={{ position:"relative",width:320 }}>
                   <Input
                     value={attSearch}
@@ -4949,9 +8003,21 @@ function ReportsPage() {
               <div style={{ display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(180px,1fr))",gap:10,marginBottom:10 }}>
                 <Field label="Schedule Name"><Input value={schedForm.name} onChange={e=>setSchedForm(p=>({...p,name:e.target.value}))} placeholder="Weekly Security Team"/></Field>
                 <Field label="Recipients (comma separated)" hint="e.g. sec@company.com, hr@company.com"><Input value={schedForm.emails} onChange={e=>setSchedForm(p=>({...p,emails:e.target.value}))} placeholder="email1@company.com, email2@company.com"/></Field>
-                <Field label="Frequency"><Sel value={schedForm.frequency} onChange={e=>setSchedForm(p=>({...p,frequency:e.target.value}))} options={[{value:"weekly",label:"Weekly"},{value:"monthly",label:"Monthly"},{value:"range",label:"Date Range (one-time)"}]}/></Field>
+                <Field label="Frequency">
+                  <div style={{ display:"flex",border:`1px solid ${TH.border}`,borderRadius:9,overflow:"hidden" }}>
+                    {[["weekly","Weekly"],["monthly","Monthly"],["range","Date Range"]].map(([v,l])=>(
+                      <button key={v} onClick={()=>setSchedForm(p=>({...p,frequency:v}))} style={{ padding:"7px 10px",fontSize:12,fontWeight:600,background:schedForm.frequency===v?TH.blue:"transparent",color:schedForm.frequency===v?"#fff":TH.muted,border:"none",cursor:"pointer",whiteSpace:"nowrap" }}>{l}</button>
+                    ))}
+                  </div>
+                </Field>
                 <Field label="Send Time"><Input type="time" value={schedForm.sendTime} onChange={e=>setSchedForm(p=>({...p,sendTime:e.target.value}))}/></Field>
-                {schedForm.frequency==="weekly"&&<Field label="Weekday"><Sel value={schedForm.weekday} onChange={e=>setSchedForm(p=>({...p,weekday:e.target.value}))} options={[{value:"0",label:"Sunday"},{value:"1",label:"Monday"},{value:"2",label:"Tuesday"},{value:"3",label:"Wednesday"},{value:"4",label:"Thursday"},{value:"5",label:"Friday"},{value:"6",label:"Saturday"}]}/></Field>}
+                {schedForm.frequency==="weekly"&&<Field label="Weekday">
+                  <div style={{ display:"flex",flexWrap:"wrap",gap:6 }}>
+                    {[["0","Sunday"],["1","Monday"],["2","Tuesday"],["3","Wednesday"],["4","Thursday"],["5","Friday"],["6","Saturday"]].map(([v,l])=>(
+                      <button key={v} onClick={()=>setSchedForm(p=>({...p,weekday:v}))} style={{ padding:"5px 9px",borderRadius:999,border:`1px solid ${schedForm.weekday===v?TH.blue:TH.border}`,background:schedForm.weekday===v?TH.blueDim:TH.surface,color:schedForm.weekday===v?TH.blue:TH.muted,fontSize:11,fontWeight:600,cursor:"pointer" }}>{l}</button>
+                    ))}
+                  </div>
+                </Field>}
                 {schedForm.frequency==="monthly"&&<Field label="Day of Month"><Input value={schedForm.dayOfMonth} onChange={e=>setSchedForm(p=>({...p,dayOfMonth:e.target.value}))} placeholder="1-31"/></Field>}
                 {schedForm.frequency==="range"&&<Field label="From Date"><Input value={schedForm.rangeFrom} onChange={e=>setSchedForm(p=>({...p,rangeFrom:e.target.value}))} placeholder="dd/mm/yyyy"/></Field>}
                 {schedForm.frequency==="range"&&<Field label="To Date"><Input value={schedForm.rangeTo} onChange={e=>setSchedForm(p=>({...p,rangeTo:e.target.value}))} placeholder="dd/mm/yyyy"/></Field>}
@@ -5289,7 +8355,7 @@ function LocationsPage() {
               <Empty icon="◫" text="No devices installed in this zone" sub="Assign a device to this zone from Device Setup or My Devices"/>
             ) : (
               <Card pad={0} style={{ overflow:"hidden" }}>
-                <Table headers={["Device","Model","IP","Status","Enrolled"]}
+                <Table headers={["Device","Model","IP","Status","Users"]}
                   rows={zoneDevices(selZone).map(d=>({ key:d._id||d.deviceId||d.id||d.ip||d.name, cells:[
                     <div style={{ display:"flex",gap:8,alignItems:"center" }}>
                       <span style={{ fontSize:14 }}>◫</span>
@@ -5301,7 +8367,7 @@ function LocationsPage() {
                     d.model||"—",
                     <code style={{ fontSize:12 }}>{d.ip||"—"}:{d.port||51211}</code>,
                     stBadge(d.status||"offline"),
-                    <span style={{ fontSize:12,fontFamily:TH.mono }}>{fNum(d.enrolled||0)}</span>
+                    <span style={{ fontSize:12,fontFamily:TH.mono }} title="Not queried from reader">{deviceReaderUserDisplay(d)}</span>
                   ]}))}
                   emptyIcon="◫"
                   emptyText="No devices installed in this zone"/>
@@ -5507,15 +8573,21 @@ function SuperAdminPage() {
 /* ═══════════════════════════════════════════════════════════════════════
    SETTINGS
 ═══════════════════════════════════════════════════════════════════════ */
-function SettingsPage({ user, onNav }) {
+function SettingsPage() {
   const { show } = useToast();
   const { data:health } = useFetch(()=>api.health(),[],null);
   const { data:smtp, reload:reloadSmtp } = useFetch(()=>api.smtpSettings(),[],null);
+  const { data:centralApi, reload:reloadCentralApi } = useFetch(()=>api.centralApiSettings(),[],null);
   const [smtpOpen, setSmtpOpen] = useState(false);
   const [smtpForm, setSmtpForm] = useState({ host:"", port:587, user:"", pass:"", from:"" });
-  const [resetOpen, setResetOpen] = useState(false);
-  const [resetPass, setResetPass] = useState("");
-  const [resetBusy, setResetBusy] = useState(false);
+  const [centralOpen, setCentralOpen] = useState(false);
+  const [centralBusy, setCentralBusy] = useState(false);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupPreview, setBackupPreview] = useState(null);
+  const backupFileRef = useRef(null);
+  const [centralForm, setCentralForm] = useState({
+    enabled:false, baseUrl:"", apiKey:"", usersPath:"/users", devicesPath:"/devices", pollMs:60000, timeoutMs:15000, autoPushToReaders:true
+  });
   const qLen = () => { try { return JSON.parse(localStorage.getItem(QK)||"[]").length; } catch { return 0; } };
   const mongoHost = (health?.config?.mongodbUri || "").replace(/^mongodb:\/\//, "").split("/")[0] || "localhost:27017";
   const ollamaHost = (health?.config?.ollamaHost || "").replace(/^https?:\/\//, "") || "localhost:11434";
@@ -5523,6 +8595,12 @@ function SettingsPage({ user, onNav }) {
   const mongoUp = health?.services?.mongodb === "up";
   const ollamaUp = health?.services?.ollama === "up";
   const smtpConfigured = Boolean(smtp?.configured);
+  const centralEnabled = Boolean(centralApi?.enabled);
+  const selfHeal = health?.selfHealing || {};
+  const selfHealState = selfHeal?.state || {};
+  const watchdog = health?.watchdog || {};
+  const watchdogState = watchdog?.state || {};
+  const queueState = health?.faceAutoRefreshQueue || {};
 
   useEffect(() => {
     if (!smtp) return;
@@ -5534,6 +8612,20 @@ function SettingsPage({ user, onNav }) {
       from: smtp.from || ""
     });
   }, [smtp]);
+
+  useEffect(() => {
+    if (!centralApi) return;
+    setCentralForm({
+      enabled: Boolean(centralApi.enabled),
+      baseUrl: centralApi.baseUrl || "",
+      apiKey: "",
+      usersPath: centralApi.usersPath || "/users",
+      devicesPath: centralApi.devicesPath || "/devices",
+      pollMs: Number(centralApi.pollMs || 60000),
+      timeoutMs: Number(centralApi.timeoutMs || 15000),
+      autoPushToReaders: Boolean(centralApi.autoPushToReaders)
+    });
+  }, [centralApi]);
 
   const saveSmtp = async () => {
     try {
@@ -5552,20 +8644,100 @@ function SettingsPage({ user, onNav }) {
     }
   };
 
-  const doResetApplication = async () => {
-    if (!resetPass) { show("Enter password", "error"); return; }
-    setResetBusy(true);
+  const saveCentralApi = async () => {
     try {
-      await api.resetApplication({ password: resetPass });
-      show("Application data reset successfully. Please login again.", "success");
-      setResetOpen(false);
-      setResetPass("");
-      clearToken();
-      window.dispatchEvent(new Event("acs:logout"));
+      setCentralBusy(true);
+      await api.centralApiSave({
+        enabled: centralForm.enabled,
+        baseUrl: centralForm.baseUrl,
+        apiKey: centralForm.apiKey,
+        usersPath: centralForm.usersPath,
+        devicesPath: centralForm.devicesPath,
+        pollMs: Number(centralForm.pollMs || 60000),
+        timeoutMs: Number(centralForm.timeoutMs || 15000),
+        autoPushToReaders: centralForm.autoPushToReaders
+      });
+      show("Central API settings saved","success");
+      setCentralOpen(false);
+      reloadCentralApi();
     } catch (e) {
-      show(e.message || "Reset failed", "error");
+      show(e.message, "error");
     } finally {
-      setResetBusy(false);
+      setCentralBusy(false);
+    }
+  };
+
+  const syncCentralNow = async () => {
+    try {
+      setCentralBusy(true);
+      const r = await api.centralApiSyncNow();
+      show(`Central sync complete (${r.usersUpserted||0} users, ${r.devicesUpserted||0} devices)`, "success");
+      reloadCentralApi();
+    } catch (e) {
+      show(e.message, "error");
+    } finally {
+      setCentralBusy(false);
+    }
+  };
+
+  const restoreBackupFile = async (file) => {
+    if (!file) return;
+    try {
+      const raw = await file.text();
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new Error("Invalid backup JSON file");
+      }
+      const dataMap = parsed?.data && typeof parsed.data === "object" ? parsed.data : parsed;
+      if (!dataMap || typeof dataMap !== "object" || Array.isArray(dataMap)) {
+        throw new Error("Backup file must contain an object with collection arrays");
+      }
+      const collections = Object.entries(dataMap)
+        .filter(([name, rows]) => name && Array.isArray(rows))
+        .map(([name, rows]) => ({ name, count: rows.length }))
+        .sort((a, b) => b.count - a.count);
+      if (!collections.length) throw new Error("Backup has no restorable collections");
+      setBackupPreview({
+        raw,
+        fileName: file.name || "backup.json",
+        app: String(parsed?.app || ""),
+        version: String(parsed?.version || ""),
+        exportedAt: String(parsed?.exportedAt || ""),
+        collections,
+        totalDocs: collections.reduce((sum, x) => sum + Number(x.count || 0), 0)
+      });
+    } catch (e) {
+      show(e.message || "Backup restore failed", "error");
+      if (backupFileRef.current) backupFileRef.current.value = "";
+    }
+  };
+  const backupImpactColor = (count = 0) => {
+    const n = Number(count || 0);
+    if (n >= 100000) return "red";
+    if (n >= 10000) return "amber";
+    return "green";
+  };
+  const backupImpactLabel = (count = 0) => {
+    const n = Number(count || 0);
+    if (n >= 100000) return "Very large";
+    if (n >= 10000) return "Large";
+    return "Small";
+  };
+  const confirmBackupRestore = async () => {
+    if (!backupPreview?.raw) return;
+    try {
+      setBackupBusy(true);
+      const r = await api.backupRestore(backupPreview.raw);
+      show(`Backup restored: ${r.restoredDocuments || 0} records across ${r.restoredCollections || 0} collections`, "success");
+      setBackupPreview(null);
+      window.location.reload();
+    } catch (e) {
+      show(e.message || "Backup restore failed", "error");
+    } finally {
+      setBackupBusy(false);
+      if (backupFileRef.current) backupFileRef.current.value = "";
     }
   };
 
@@ -5587,8 +8759,9 @@ function SettingsPage({ user, onNav }) {
           <KV label="Host"      value={mongoHost} mono/>
           <KV label="Database"  value="expo-fr" mono/>
           <KV label="Status"    value={mongoUp?"Connected":"Disconnected"} color={mongoUp?TH.green:TH.red}/>
-          <KV label="Employees" value={fNum(health?.employees)} mono/>
-          <KV label="Log Records" value={fNum(health?.totalLogs)} mono/>
+          <KV label="Employees" value={fNum(health?.counts?.employees ?? 0)} mono/>
+          <KV label="Visitors" value={fNum(health?.counts?.visitors ?? 0)} mono/>
+          <KV label="Log Records" value={fNum(health?.counts?.logs ?? 0)} mono/>
         </Card>
 
         <Card>
@@ -5596,6 +8769,14 @@ function SettingsPage({ user, onNav }) {
           <KV label="Host"          value={ollamaHost} mono/>
           <KV label="Active Model"  value={health?.ollama?.model||"llama3.2"} mono/>
           <KV label="Status"        value={ollamaUp?"Online":"Offline"} color={ollamaUp?TH.green:TH.red}/>
+          {!ollamaUp && (
+            <div style={{ fontSize:12,color:TH.muted,marginTop:8,lineHeight:1.45 }}>
+              {(ollamaHost.includes("localhost") || ollamaHost.startsWith("127.0.0.1")) && (
+                <>If the API runs in Docker, set Ollama to <code style={{ fontSize:11 }}>http://ollama:11434</code> (localhost here is the API container, not Ollama). </>
+              )}
+              {health?.errors?.ollama ? `(${health.errors.ollama})` : ""}
+            </div>
+          )}
           <KV label="Claude Vision" value="Active (Enrollment AI)" color={TH.green}/>
         </Card>
 
@@ -5608,12 +8789,40 @@ function SettingsPage({ user, onNav }) {
         </Card>
 
         <Card>
-          <div style={{ fontSize:14,fontWeight:700,color:TH.text,marginBottom:14 }}>Server</div>
-          <KV label="Model"   value={health?.server?.model||"Dell PowerEdge R440"}/>
-          <KV label="OS"      value={health?.server?.os||"Ubuntu 22.04 LTS"}/>
-          <KV label="Node.js" value={health?.server?.node||"v18 LTS"} mono/>
-          <KV label="Uptime"  value={health?.server?.uptime||"—"} mono/>
-          <KV label="Memory"  value={health?.server?.memory||"—"}/>
+          <div style={{ fontSize:14,fontWeight:700,color:TH.text,marginBottom:14 }}>API process</div>
+          <KV label="Hostname" value={health?.serverRuntime?.hostname ?? "—"} mono/>
+          <KV label="Platform" value={health?.serverRuntime?.platform ?? "—"} mono/>
+          <KV label="Node.js" value={health?.serverRuntime?.nodeVersion ?? "—"} mono/>
+          <KV label="Uptime" value={health?.serverRuntime?.uptimeSec != null ? formatProcUptime(health.serverRuntime.uptimeSec) : "—"} mono/>
+          <KV label="Memory (used/total)" value={health?.serverRuntime?.memory ?? "—"} mono/>
+          <KV
+            label="Visitor QR folder"
+            value={
+              health?.config?.visitorQrStorageEnabled === false
+                ? "disabled"
+                : (health?.config?.visitorQrStorageDir || "data/visitor-qr-codes").replace(/^https?:\/\//, "")
+            }
+            mono
+          />
+        </Card>
+
+        <Card>
+          <div style={{ fontSize:14,fontWeight:700,color:TH.text,marginBottom:14 }}>System Health</div>
+          <KV label="Self-healing" value={selfHeal?.enabled ? "Enabled" : "Disabled"} color={selfHeal?.enabled ? TH.green : TH.red}/>
+          <KV label="Self-heal recoveries" value={fNum(selfHealState?.recoveries ?? 0)} mono/>
+          <KV label="Self-heal reason" value={selfHealState?.lastReason || "—"} mono/>
+          <KV label="Watchdog" value={watchdog?.enabled ? "Enabled" : "Disabled"} color={watchdog?.enabled ? TH.green : TH.red}/>
+          <KV label="Watchdog triggers" value={fNum(watchdogState?.triggers ?? 0)} mono/>
+          <KV label="Face queue" value={`${fNum(queueState?.queued ?? 0)} queued · ${fNum(queueState?.processed ?? 0)} done · ${fNum(queueState?.failed ?? 0)} failed`} mono/>
+          <div style={{ marginTop:10,paddingTop:10,borderTop:`1px solid ${TH.border}` }}>
+            <div style={{ fontSize:11,color:TH.muted,marginBottom:4 }}>Last recovery actions</div>
+            <div style={{ display:"flex",flexWrap:"wrap",gap:6 }}>
+              {[...(watchdogState?.lastActions||[]), ...(selfHealState?.lastActions||[])].slice(0,6).map((a,i)=>(
+                <Badge key={`${a?.action||"act"}-${i}`} color={a?.ok ? "green" : "red"} sm>{`${a?.action||"action"}:${a?.ok?"ok":"fail"}`}</Badge>
+              ))}
+              {(!watchdogState?.lastActions?.length && !selfHealState?.lastActions?.length) && <Badge color="gray" sm>no recent actions</Badge>}
+            </div>
+          </div>
         </Card>
 
         <Card>
@@ -5630,6 +8839,28 @@ function SettingsPage({ user, onNav }) {
 
         <Card>
           <div style={{ display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14 }}>
+            <div style={{ fontSize:14,fontWeight:700,color:TH.text }}>Central API Interface</div>
+            <div style={{ display:"flex",gap:8 }}>
+              <Btn sz="xs" v="secondary" onClick={syncCentralNow} loading={centralBusy}>Sync now</Btn>
+              <Btn sz="xs" onClick={()=>setCentralOpen(true)}>{centralEnabled ? "Edit" : "Setup"}</Btn>
+            </div>
+          </div>
+          <KV label="Mode" value="Hybrid (Pull + Push + Reader Events)" color={TH.blue}/>
+          <KV label="Status" value={centralEnabled ? "Enabled" : "Disabled"} color={centralEnabled ? TH.green : TH.amber}/>
+          <KV label="Base URL" value={centralApi?.baseUrl || "Not set"} mono/>
+          <KV label="Users Path" value={centralApi?.usersPath || "/users"} mono/>
+          <KV label="Devices Path" value={centralApi?.devicesPath || "/devices"} mono/>
+          <KV label="Poll Interval" value={`${Math.round(Number(centralApi?.pollMs || 60000) / 1000)}s`} mono/>
+          <KV label="Last Sync" value={centralApi?.lastSyncAt ? fDT(centralApi.lastSyncAt) : "Never"} mono/>
+          <KV
+            label="Last Result"
+            value={centralApi?.lastSyncOk===null ? "Not run" : centralApi?.lastSyncOk ? "Success" : (centralApi?.lastSyncError || "Failed")}
+            color={centralApi?.lastSyncOk ? TH.green : (centralApi?.lastSyncOk===false ? TH.red : TH.muted)}
+          />
+        </Card>
+
+        <Card>
+          <div style={{ display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14 }}>
             <div style={{ fontSize:14,fontWeight:700,color:TH.text }}>SMTP / Email</div>
             <Btn sz="xs" onClick={()=>setSmtpOpen(true)}>{smtpConfigured ? "Edit" : "Setup"}</Btn>
           </div>
@@ -5641,20 +8872,80 @@ function SettingsPage({ user, onNav }) {
         </Card>
 
         <Card>
-          <div style={{ display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:14 }}>
-            <div style={{ fontSize:14,fontWeight:700,color:TH.text }}>Application Reset</div>
-            <Badge color="red" sm>DANGER</Badge>
+          <div style={{ fontSize:14,fontWeight:700,color:TH.text,marginBottom:14 }}>Data Management</div>
+          <div style={{ display:"flex",gap:10,flexWrap:"wrap" }}>
+            <Btn v="secondary" sz="sm" onClick={async()=>{
+              try {
+                const res = await api.backupDownload();
+                await saveDownloadResponse(res, "expo-fr-backup");
+                show("Backup downloaded", "success");
+              } catch (e) {
+                show(e.message, "error");
+              }
+            }}>⬇ Backup Data</Btn>
+            <Btn v="secondary" sz="sm" loading={backupBusy} onClick={() => backupFileRef.current?.click()}>⬆ Upload Restore Backup</Btn>
+            <input
+              ref={backupFileRef}
+              type="file"
+              accept=".json,application/json"
+              style={{ display:"none" }}
+              onChange={(e)=>restoreBackupFile(e.target.files?.[0] || null)}
+            />
+            <Btn v="destructive" sz="sm" onClick={async()=>{
+              if(!confirm("Delete ALL logs from database AND Suprema device permanently?")) return;
+              try {
+                const r = await apiFetch("/logs/all", {method:"DELETE"});
+                await apiFetch("/devices/logs/all", {method:"DELETE"}).catch(()=>{});
+                show(`Deleted ${r.deleted} logs from DB + device cleared`, "success");
+              } catch(e) { show(e.message,"error"); }
+            }}>🗑 Clear All Logs</Btn>
+            <Btn v="destructive" sz="sm" onClick={async()=>{
+              if(!confirm("Delete ALL enrolled users from Suprema device?")) return;
+              try {
+                const r = await apiFetch("/devices/users/all", {method:"DELETE"});
+                const ok = r.results?.filter(x=>x.ok).length || 0;
+                show(`Deleted users from ${ok} device(s)`, "success");
+              } catch(e) { show(e.message,"error"); }
+            }}>🗑 Clear Device Users</Btn>
           </div>
-          <div style={{ fontSize:12,color:TH.muted,lineHeight:1.6,marginBottom:12 }}>
-            Reset will clear employees, visitors, logs, alerts, devices, buildings, zones, and attendance schedules. SMTP and account settings are kept.
-          </div>
-          <Btn v="destructive" sz="sm" onClick={()=>setResetOpen(true)} disabled={String(user?.role||"").toLowerCase()!=="superadmin"}>
-            Reset Application
-          </Btn>
-          {String(user?.role||"").toLowerCase()!=="superadmin"&&
-            <div style={{ marginTop:8,fontSize:11,color:TH.muted }}>Only superadmin can perform reset.</div>}
         </Card>
       </div>
+
+      {backupPreview && <Modal
+        title="Preview Backup Restore"
+        subtitle="Confirm what will be replaced before restore"
+        width={720}
+        onClose={()=>{ if (!backupBusy) setBackupPreview(null); }}
+        footer={<div style={{ display:"flex",gap:8,justifyContent:"flex-end" }}>
+          <Btn v="ghost" onClick={()=>setBackupPreview(null)} disabled={backupBusy}>Cancel</Btn>
+          <Btn v="destructive" onClick={confirmBackupRestore} loading={backupBusy}>
+            Restore Now (Replace Existing Data)
+          </Btn>
+        </div>}
+      >
+        <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:12 }}>
+          <KV label="File" value={backupPreview.fileName} mono/>
+          <KV label="App" value={backupPreview.app || "—"} mono/>
+          <KV label="Version" value={backupPreview.version || "—"} mono/>
+          <KV label="Exported" value={backupPreview.exportedAt ? fDT(backupPreview.exportedAt) : "—"} mono/>
+          <KV label="Collections" value={fNum(backupPreview.collections.length)} mono/>
+          <KV label="Total Records" value={fNum(backupPreview.totalDocs)} mono/>
+        </div>
+        <div style={{ fontSize:12,color:TH.amber,marginBottom:8 }}>
+          Warning: restore will delete current records in these collections and replace them from this backup.
+        </div>
+        <div style={{ maxHeight:280,overflow:"auto",border:`1px solid ${TH.border}`,borderRadius:10,background:TH.surface }}>
+          {backupPreview.collections.map((c) => (
+            <div key={c.name} style={{ display:"flex",justifyContent:"space-between",padding:"8px 10px",borderBottom:`1px solid ${TH.border}` }}>
+              <div style={{ display:"flex",alignItems:"center",gap:8 }}>
+                <span style={{ fontSize:12,fontFamily:TH.mono,color:TH.text }}>{c.name}</span>
+                <Badge color={backupImpactColor(c.count)} sm>{backupImpactLabel(c.count)}</Badge>
+              </div>
+              <Badge color={backupImpactColor(c.count)} sm>{fNum(c.count)} rows</Badge>
+            </div>
+          ))}
+        </div>
+      </Modal>}
 
       {smtpOpen && <Modal
         title="SMTP Configuration"
@@ -5679,23 +8970,39 @@ function SettingsPage({ user, onNav }) {
         </div>
       </Modal>}
 
-      {resetOpen && <Modal
-        title="Reset Application"
-        subtitle="Enter superadmin password to confirm irreversible reset"
-        width={520}
-        onClose={()=>{ setResetOpen(false); setResetPass(""); }}
+      {centralOpen && <Modal
+        title="Central API Interface"
+        subtitle="Pull central updates, then push users/cards to readers while readers push live events to this app"
+        width={640}
+        onClose={()=>setCentralOpen(false)}
         footer={<div style={{ display:"flex",gap:8,justifyContent:"flex-end" }}>
-          <Btn v="ghost" onClick={()=>{ setResetOpen(false); setResetPass(""); }}>Cancel</Btn>
-          <Btn v="destructive" loading={resetBusy} onClick={doResetApplication}>Confirm Reset</Btn>
+          <Btn v="ghost" onClick={()=>setCentralOpen(false)}>Cancel</Btn>
+          <Btn onClick={saveCentralApi} loading={centralBusy} disabled={centralForm.enabled && !centralForm.baseUrl}>Save Interface</Btn>
         </div>}
       >
-        <div style={{ display:"flex",flexDirection:"column",gap:12 }}>
-          <div style={{ fontSize:12,color:TH.amber,background:TH.amberDim,border:`1px solid ${TH.amber}40`,borderRadius:9,padding:"10px 12px" }}>
-            This action cannot be undone.
+        <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:14 }}>
+          <div style={{ gridColumn:"1 / -1" }}>
+            <label style={{ display:"flex",alignItems:"center",gap:8,cursor:"pointer",fontSize:13,color:TH.text }}>
+              <input type="checkbox" checked={centralForm.enabled} onChange={e=>setCentralForm(p=>({ ...p, enabled:e.target.checked }))} />
+              Enable central API synchronization
+            </label>
           </div>
-          <Field label="Superadmin Password" required>
-            <Input type="password" value={resetPass} onChange={e=>setResetPass(e.target.value)} placeholder="Enter password"/>
+          <Field label="Central API Base URL" required>
+            <Input value={centralForm.baseUrl} onChange={e=>setCentralForm(p=>({ ...p, baseUrl:e.target.value }))} placeholder="https://central.example.com/api"/>
           </Field>
+          <Field label="API Key / Bearer token">
+            <Input type="password" value={centralForm.apiKey} onChange={e=>setCentralForm(p=>({ ...p, apiKey:e.target.value }))} placeholder={centralApi?.hasApiKey ? "Leave blank to keep existing key" : "Enter token"}/>
+          </Field>
+          <Field label="Users Path"><Input value={centralForm.usersPath} onChange={e=>setCentralForm(p=>({ ...p, usersPath:e.target.value }))} placeholder="/users"/></Field>
+          <Field label="Devices Path"><Input value={centralForm.devicesPath} onChange={e=>setCentralForm(p=>({ ...p, devicesPath:e.target.value }))} placeholder="/devices"/></Field>
+          <Field label="Poll Interval (ms)"><Input type="number" value={centralForm.pollMs} onChange={e=>setCentralForm(p=>({ ...p, pollMs:e.target.value }))} placeholder="60000"/></Field>
+          <Field label="Request Timeout (ms)"><Input type="number" value={centralForm.timeoutMs} onChange={e=>setCentralForm(p=>({ ...p, timeoutMs:e.target.value }))} placeholder="15000"/></Field>
+          <div style={{ gridColumn:"1 / -1" }}>
+            <label style={{ display:"flex",alignItems:"center",gap:8,cursor:"pointer",fontSize:13,color:TH.text }}>
+              <input type="checkbox" checked={centralForm.autoPushToReaders} onChange={e=>setCentralForm(p=>({ ...p, autoPushToReaders:e.target.checked }))} />
+              Auto push enrollment updates to readers after pull
+            </label>
+          </div>
         </div>
       </Modal>}
     </div>
@@ -5724,24 +9031,83 @@ export default function App() {
     } catch { clearToken(); return null; }
   });
 
-  const [page,     setPage]     = useState("dashboard");
+  const [page,     setPage]     = useState(() => parseHashPage() || "dashboard");
+  const [pageHistory, setPageHistory] = useState([]);
+  const [enrollTarget, setEnrollTarget] = useState(null);
   const [navOpen,  setNavOpen]  = useState(true);
   const [syncMsg,  setSyncMsg]  = useState(null);
   const [alertCount, setAlertCount] = useState(0);
   const mainRef = useRef(null);
 
-  // Verify token with server on mount
+  // Verify token with server on mount (retries: rapid refresh / cold API must not wipe a valid session)
   useEffect(() => {
-    if (!user) return;
-    api.me().then(u => { if (u) setUser(u); }).catch(() => { clearToken(); setUser(null); });
+    let cancelled = false;
+    (async () => {
+      if (!getToken()) return;
+
+      const maxAttempts = 4;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (cancelled) return;
+        if (attempt > 0) await new Promise((r) => setTimeout(r, 250 * attempt));
+
+        try {
+          const u = await api.me();
+          if (cancelled) return;
+          if (u) {
+            setUser(u);
+            return;
+          }
+          // null only after apiFetch handled 401 (token already cleared + acs:logout)
+          setUser(null);
+          return;
+        } catch {
+          /* transient: network, 5xx, aborted fetch — do NOT clearToken */
+        }
+      }
+
+      if (!cancelled && getToken()) {
+        console.warn(
+          "[session] /auth/me failed after retries; keeping session until token expires or API recovers."
+        );
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Global logout event
   useEffect(() => {
-    const fn = () => { setUser(null); setPage("dashboard"); };
+    const fn = () => {
+      setUser(null);
+      setPage("dashboard");
+      setPageHistory([]);
+      try {
+        const u = new URL(window.location.href);
+        u.hash = "";
+        window.history.replaceState(null, "", u.pathname + u.search);
+      } catch {
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      }
+    };
     window.addEventListener("acs:logout", fn);
     return () => window.removeEventListener("acs:logout", fn);
   }, []);
+
+  // Keep URL hash in sync so refresh stays on the same screen (RBAC-safe).
+  // useLayoutEffect: update address bar before paint so quick F5 keeps #/route.
+  useLayoutEffect(() => {
+    if (!user) return;
+    if (!allowedPage(user, page)) {
+      setPage("dashboard");
+      setPageHistory([]);
+      window.history.replaceState(null, "", hashForPage("dashboard"));
+      return;
+    }
+    const want = hashForPage(page);
+    if (window.location.hash !== want) window.history.replaceState(null, "", want);
+  }, [user, page]);
 
   // Offline sync
   const online = useOfflineSync(useCallback(msg => {
@@ -5766,10 +9132,35 @@ export default function App() {
     if (msg.type==="NEW_ALERT") setAlertCount(n=>n+1);
   }, []));
 
-  // Navigate helper with RBAC
+  // Navigate helper with RBAC (normalized role — matches Sidebar / JWT variants)
   const nav = useCallback(p => {
-    if (can(user?.role, p) || user?.role==="superadmin") setPage(p);
+    const r = normRole(user);
+    if (!(can(r, p) || r === "superadmin")) return;
+    setPage((cur) => {
+      if (cur === p) return cur;
+      setPageHistory((h) => [...h, cur]);
+      window.history.replaceState(null, "", hashForPage(p));
+      return p;
+    });
   }, [user]);
+  const goBackPage = useCallback(() => {
+    setPageHistory((h) => {
+      if (!h.length) return h;
+      const prev = h[h.length - 1];
+      setPage(prev);
+      window.history.replaceState(null, "", hashForPage(prev));
+      return h.slice(0, -1);
+    });
+  }, []);
+  const goEnroll = useCallback((employee) => {
+    setEnrollTarget(employee || null);
+    setPage((cur) => {
+      if (cur === "enrollment") return cur;
+      setPageHistory((h) => [...h, cur]);
+      window.history.replaceState(null, "", hashForPage("enrollment"));
+      return "enrollment";
+    });
+  }, []);
 
   useEffect(() => {
     mainRef.current?.scrollTo({ top: 0, left: 0, behavior: "auto" });
@@ -5786,9 +9177,9 @@ export default function App() {
     setup:       <DeviceSetupPage/>,
     models:      <DeviceModelsPage onNav={nav}/>,
     credentials: <CredentialsPage/>,
-    employees:   <EmployeesPage    onNav={nav}/>,
-    enrollment:  <EnrollmentPage/>,
-    visitors:    <VisitorsPage/>,
+    employees:   <EmployeesPage    onNav={nav} onEnroll={goEnroll}/>,
+    enrollment:  <EnrollmentPage   preselectedEmployee={enrollTarget} onNav={nav}/>,
+    visitors:    <VisitorsPage     onNav={nav} onEnroll={goEnroll}/>,
     footprints:  <FootprintsPage/>,
     alerts:      <AlertsPage/>,
     threats:     <ThreatIntelPage/>,
@@ -5797,7 +9188,7 @@ export default function App() {
     export:      <ExportPage/>,
     locations:   <LocationsPage/>,
     superadmin:  <SuperAdminPage/>,
-    settings:    <SettingsPage user={user} onNav={nav}/>,
+    settings:    <SettingsPage/>,
     ai:          <AIPage/>,
     ai_insights: <AIInsightsPage/>,
   };
@@ -5806,16 +9197,34 @@ export default function App() {
     <ToastProvider>
       <style>{GCSS}</style>
       {!user ? (
-        <LoginPage onLogin={u=>{ setUser(u); setPage("dashboard"); }}/>
+        <LoginPage onLogin={u=>{
+          setUser(u);
+          setPageHistory([]);
+          const fromHash = parseHashPage() || "dashboard";
+          const next = allowedPage(u, fromHash) ? fromHash : "dashboard";
+          setPage(next);
+          window.history.replaceState(null, "", hashForPage(next));
+        }}/>
       ) : (
         <div style={{ display:"flex", height:"100vh", overflow:"hidden", background:TH.bg }}>
           <Sidebar page={page} onNav={nav} user={user} open={navOpen} onToggle={()=>setNavOpen(o=>!o)} alertCount={alertCount}/>
           <div style={{ flex:1, display:"flex", flexDirection:"column", overflow:"hidden", minWidth:0 }}>
-            <TopBar page={page} user={user} onLogout={()=>{setUser(null);setPage("dashboard");}} online={online} onNav={nav}/>
+            <TopBar page={page} user={user} onLogout={()=>{
+              setUser(null);
+              setPage("dashboard");
+              setPageHistory([]);
+              try {
+                const u = new URL(window.location.href);
+                u.hash = "";
+                window.history.replaceState(null, "", u.pathname + u.search);
+              } catch {
+                window.history.replaceState(null, "", window.location.pathname + window.location.search);
+              }
+            }} online={online} onNav={nav} onBack={goBackPage} canGoBack={pageHistory.length>0}/>
             <OfflineBanner online={online} syncMsg={syncMsg}/>
             <main ref={mainRef} style={{ flex:1, overflowY:"auto", padding:22, background:TH.bg, backgroundImage:"radial-gradient(900px 420px at 85% -20%, rgba(77,138,240,.14), transparent 62%), radial-gradient(760px 360px at -20% 0%, rgba(0,212,255,.08), transparent 60%), repeating-linear-gradient(135deg, rgba(255,255,255,.02) 0 1px, transparent 1px 7px)" }}>
               <div className="fade-page" key={page}>
-                {can(user.role, page) || user.role==="superadmin" || page==="dashboard"
+                {can(normRole(user), page) || normRole(user) === "superadmin" || page === "dashboard"
                   ? (PAGES[page] || <DashboardPage onNav={nav}/>)
                   : (
                     <div style={{ display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", minHeight:320, gap:12, textAlign:"center" }}>

@@ -1,7 +1,7 @@
 // GENERATED CODE -- DO NOT EDIT!
 
 'use strict';
-var grpc = require('grpc');
+var grpc = require('@grpc/grpc-js');
 var event_pb = require('./event_pb.js');
 var err_pb = require('./err_pb.js');
 var tna_pb = require('./tna_pb.js');
@@ -295,7 +295,7 @@ function deserialize_event_SubscribeRealtimeLogRequest(buffer_arg) {
 
 var EventService = exports.EventService = {
   enableMonitoring: {
-    path: '/event.Event/EnableMonitoring',
+    path: '/gsdk.event.Event/EnableMonitoring',
     requestStream: false,
     responseStream: false,
     requestType: event_pb.EnableMonitoringRequest,
@@ -306,7 +306,7 @@ var EventService = exports.EventService = {
     responseDeserialize: deserialize_event_EnableMonitoringResponse,
   },
   enableMonitoringMulti: {
-    path: '/event.Event/EnableMonitoringMulti',
+    path: '/gsdk.event.Event/EnableMonitoringMulti',
     requestStream: false,
     responseStream: false,
     requestType: event_pb.EnableMonitoringMultiRequest,
@@ -317,7 +317,7 @@ var EventService = exports.EventService = {
     responseDeserialize: deserialize_event_EnableMonitoringMultiResponse,
   },
   disableMonitoring: {
-    path: '/event.Event/DisableMonitoring',
+    path: '/gsdk.event.Event/DisableMonitoring',
     requestStream: false,
     responseStream: false,
     requestType: event_pb.DisableMonitoringRequest,
@@ -328,7 +328,7 @@ var EventService = exports.EventService = {
     responseDeserialize: deserialize_event_DisableMonitoringResponse,
   },
   disableMonitoringMulti: {
-    path: '/event.Event/DisableMonitoringMulti',
+    path: '/gsdk.event.Event/DisableMonitoringMulti',
     requestStream: false,
     responseStream: false,
     requestType: event_pb.DisableMonitoringMultiRequest,
@@ -339,7 +339,7 @@ var EventService = exports.EventService = {
     responseDeserialize: deserialize_event_DisableMonitoringMultiResponse,
   },
   subscribeRealtimeLog: {
-    path: '/event.Event/SubscribeRealtimeLog',
+    path: '/gsdk.event.Event/SubscribeRealtimeLog',
     requestStream: false,
     responseStream: true,
     requestType: event_pb.SubscribeRealtimeLogRequest,
@@ -351,7 +351,7 @@ var EventService = exports.EventService = {
   },
   // just close the stream to stop monitoring
   getLog: {
-    path: '/event.Event/GetLog',
+    path: '/gsdk.event.Event/GetLog',
     requestStream: false,
     responseStream: false,
     requestType: event_pb.GetLogRequest,
@@ -362,7 +362,7 @@ var EventService = exports.EventService = {
     responseDeserialize: deserialize_event_GetLogResponse,
   },
   getLogWithFilter: {
-    path: '/event.Event/GetLogWithFilter',
+    path: '/gsdk.event.Event/GetLogWithFilter',
     requestStream: false,
     responseStream: false,
     requestType: event_pb.GetLogWithFilterRequest,
@@ -373,7 +373,7 @@ var EventService = exports.EventService = {
     responseDeserialize: deserialize_event_GetLogWithFilterResponse,
   },
   getImageLog: {
-    path: '/event.Event/GetImageLog',
+    path: '/gsdk.event.Event/GetImageLog',
     requestStream: false,
     responseStream: false,
     requestType: event_pb.GetImageLogRequest,
@@ -384,7 +384,7 @@ var EventService = exports.EventService = {
     responseDeserialize: deserialize_event_GetImageLogResponse,
   },
   getImageFilter: {
-    path: '/event.Event/GetImageFilter',
+    path: '/gsdk.event.Event/GetImageFilter',
     requestStream: false,
     responseStream: false,
     requestType: event_pb.GetImageFilterRequest,
@@ -395,7 +395,7 @@ var EventService = exports.EventService = {
     responseDeserialize: deserialize_event_GetImageFilterResponse,
   },
   setImageFilter: {
-    path: '/event.Event/SetImageFilter',
+    path: '/gsdk.event.Event/SetImageFilter',
     requestStream: false,
     responseStream: false,
     requestType: event_pb.SetImageFilterRequest,
@@ -406,7 +406,7 @@ var EventService = exports.EventService = {
     responseDeserialize: deserialize_event_SetImageFilterResponse,
   },
   setImageFilterMulti: {
-    path: '/event.Event/SetImageFilterMulti',
+    path: '/gsdk.event.Event/SetImageFilterMulti',
     requestStream: false,
     responseStream: false,
     requestType: event_pb.SetImageFilterMultiRequest,
@@ -417,7 +417,7 @@ var EventService = exports.EventService = {
     responseDeserialize: deserialize_event_SetImageFilterMultiResponse,
   },
   clearLog: {
-    path: '/event.Event/ClearLog',
+    path: '/gsdk.event.Event/ClearLog',
     requestStream: false,
     responseStream: false,
     requestType: event_pb.ClearLogRequest,
@@ -428,7 +428,7 @@ var EventService = exports.EventService = {
     responseDeserialize: deserialize_event_ClearLogResponse,
   },
   clearLogMulti: {
-    path: '/event.Event/ClearLogMulti',
+    path: '/gsdk.event.Event/ClearLogMulti',
     requestStream: false,
     responseStream: false,
     requestType: event_pb.ClearLogMultiRequest,

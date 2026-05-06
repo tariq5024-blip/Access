@@ -19,7 +19,7 @@ import {
    ───────────────────────────────────────────────────────────────────────
    React 18 · Vite · MongoDB 7 · Node 18 · G-SDK 1.7.2
    Ollama ARIA · Claude Vision · Docker · Nginx
-   Zero mock data · Full RBAC · Offline sync · WebSocket
+   Full RBAC · Offline sync · WebSocket
 ═══════════════════════════════════════════════════════════════════════ */
 
 // ── API Base ──────────────────────────────────────────────────────────
@@ -127,7 +127,6 @@ const api = {
   logs:      p  => apiFetch(`/logs?${new URLSearchParams(p)}`),
   logStats:  () => apiFetch("/logs/stats"),
   logSearch: p  => apiFetch(`/logs/search?${new URLSearchParams(p)}`),
-  logSimUnknownDenied: () => apiFetch("/logs/simulate-unknown-denied", { method:"POST" }),
 
   // enrollment & AI
   analyzePhoto:  b => apiFetch("/enrollment/analyze",   { method:"POST", body:JSON.stringify(b) }),
@@ -200,6 +199,30 @@ const can = (role, page) => {
   if (page === "ai_insights" && p.includes("ai")) return true;
   return false;
 };
+
+const APP_PAGE_IDS = new Set([
+  "dashboard","monitor","logs","devices","setup","models","credentials",
+  "employees","enrollment","visitors","footprints","alerts","threats","sync",
+  "reports","export","locations","superadmin","settings","ai","ai_insights",
+]);
+
+function parseHashPage() {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.location.hash.replace(/^#\/?/, "").split(/[?&#]/)[0].trim();
+    if (raw && APP_PAGE_IDS.has(raw)) return raw;
+  } catch {}
+  return null;
+}
+
+function hashForPage(p) {
+  return `#/${p}`;
+}
+
+function allowedPage(user, p) {
+  if (!user) return false;
+  return can(user.role, p) || user.role === "superadmin" || p === "dashboard";
+}
 
 // ── Design tokens ─────────────────────────────────────────────────────
 const TH = {
@@ -507,6 +530,15 @@ const fRel = d => {
   return `${~~(s/86400)}d ago`;
 };
 const fNum = n => n == null ? "—" : Number(n).toLocaleString();
+const formatProcUptime = (sec) => {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+};
 
 /* ═══════════════════════════════════════════════════════════════════════
    PRIMITIVE COMPONENTS
@@ -1642,20 +1674,44 @@ const DM = [
   {model:"XPass 2",           code:"XP2",  face:false,card:true,pin:false,mobile:false,npu:false,ip65:true},
   {model:"BioStation L2",     code:"BSL2", face:false,card:true,pin:true,mobile:false,npu:false,ip65:false},
 ];
-const ZONES_LIST = ["Main Entrance","Server Room","Lab A","Lab B","Executive Floor","Parking","Loading Dock","Data Center","Finance Floor","Lobby","R&D Wing","Archives","Cafeteria"];
+function emptyDeviceWizardForm() {
+  return {
+    name: "",
+    model: "BioStation 3",
+    ip: "",
+    port: "",
+    zone: "",
+    ssl: true,
+    liveness: true,
+    apb: true,
+    doorSec: "3",
+    mask: "allow",
+    offlineBuf: true,
+    authMode: "Face Only",
+    testResult: null
+  };
+}
 
 function DeviceSetupPage() {
   const { show } = useToast();
+  const { data: zData } = useFetch(() => api.zones(), [], []);
   const [step,    setStep]    = useState(1);
   const [testing, setTesting] = useState(false);
   const [tested,  setTested]  = useState(false);
   const [saving,  setSaving]  = useState(false);
   const [done,    setDone]    = useState(null);
-  const [form,    setForm]    = useState({
-    name:"",model:"BioStation 3",ip:"",port:"51211",zone:"Main Entrance",ssl:true,
-    liveness:true,apb:true,doorSec:"3",mask:"allow",offlineBuf:true,
-    authMode:"Face Only",testResult:null,
-  });
+  const [form,    setForm]    = useState(() => emptyDeviceWizardForm());
+  const zoneOptions = useMemo(() => {
+    const rows = Array.isArray(zData) ? zData : [];
+    const names = rows
+      .map((z) => String(z?.name || "").trim())
+      .filter(Boolean)
+      .map((name) => ({ value:name, label:name }));
+    if (!names.length) {
+      return [{ value: "", label: "No zones yet — add under Locations" }];
+    }
+    return [{ value: "", label: "Select a zone…" }, ...names];
+  }, [zData]);
   const ff = (k,v) => setForm(p=>({...p,[k]:v}));
   const STEPS = ["1. Network","2. Test","3. Settings","4. Auth","5. Confirm"];
 
@@ -1663,7 +1719,12 @@ function DeviceSetupPage() {
     if(!form.ip){ show("Enter IP first","error"); return; }
     setTesting(true); ff("testResult",null);
     try {
-      const r = await api.deviceTest({ ip:form.ip, port:parseInt(form.port)||51211, ssl:form.ssl });
+      const r = await api.deviceTest({
+        ip: form.ip,
+        port: parseInt(form.port, 10) || 51211,
+        ssl: form.ssl,
+        useSSL: form.ssl
+      });
       ff("testResult",{ok:true,...r}); setTested(true);
       show("Connection successful!","success");
     } catch(e) {
@@ -1691,7 +1752,7 @@ function DeviceSetupPage() {
         <div style={{ fontSize:24,fontWeight:800,color:TH.green,marginBottom:8 }}>Device Added!</div>
         <div style={{ fontSize:14,color:TH.muted,marginBottom:20 }}>{form.name} is connected and syncing with G-SDK.</div>
         <div style={{ display:"flex",gap:10,justifyContent:"center" }}>
-          <Btn v="ghost" onClick={()=>{setDone(null);setStep(1);setTested(false);setForm(p=>({...p,name:"",ip:"",testResult:null}));}}>Add Another</Btn>
+          <Btn v="ghost" onClick={()=>{setDone(null);setStep(1);setTested(false);setForm(emptyDeviceWizardForm());}}>Add Another</Btn>
         </div>
       </GlassCard>
     </div>
@@ -1729,11 +1790,11 @@ function DeviceSetupPage() {
             ))}
           </GlassCard>
           <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:16 }}>
-            <Field label="Device Name" required hint="e.g. Main Entrance A"><Input value={form.name} onChange={e=>ff("name",e.target.value)} placeholder="Main Entrance A"/></Field>
+            <Field label="Device Name" required hint="e.g. Main Entrance A"><Input value={form.name} onChange={e=>ff("name",e.target.value)} placeholder="e.g. Main Entrance A" autoComplete="off"/></Field>
             <Field label="Model"><Sel value={form.model} onChange={e=>ff("model",e.target.value)} options={DM.map(m=>({value:m.model,label:m.model}))}/></Field>
-            <Field label="IP Address" required hint="Default: 192.168.1.110"><Input value={form.ip} onChange={e=>ff("ip",e.target.value)} placeholder="192.168.10.100"/></Field>
-            <Field label="Port" hint="51211 clear · 51212 SSL"><Input value={form.port} onChange={e=>ff("port",e.target.value)} placeholder="51211"/></Field>
-            <Field label="Zone"><Sel value={form.zone} onChange={e=>ff("zone",e.target.value)} options={ZONES_LIST.map(z=>({value:z,label:z}))}/></Field>
+            <Field label="IP Address" required hint="From device: Settings → Network"><Input value={form.ip} onChange={e=>ff("ip",e.target.value)} placeholder="192.168.x.x" autoComplete="off"/></Field>
+            <Field label="Port" hint="51211 clear · 51212 SSL (empty = 51211)"><Input value={form.port} onChange={e=>ff("port",e.target.value)} placeholder="51211" autoComplete="off"/></Field>
+            <Field label="Zone" hint="Define zones under Locations if missing"><Sel value={form.zone} onChange={e=>ff("zone",e.target.value)} options={zoneOptions}/></Field>
             <Field label="Security"><div style={{ display:"flex",flexDirection:"column",gap:8,marginTop:6 }}>
               {[["true","SSL/TLS Encrypted"],["false","No SSL (testing)"]].map(([v,l])=>(
                 <label key={v} style={{ display:"flex",gap:9,alignItems:"center",cursor:"pointer" }}>
@@ -1743,7 +1804,7 @@ function DeviceSetupPage() {
               ))}
             </div></Field>
           </div>
-          <div style={{ display:"flex",justifyContent:"flex-end" }}><Btn disabled={!form.ip||!form.name} onClick={()=>setStep(2)}>Continue →</Btn></div>
+          <div style={{ display:"flex",justifyContent:"flex-end" }}><Btn disabled={!form.ip||!form.name||!form.zone} onClick={()=>setStep(2)}>Continue →</Btn></div>
         </div>}
 
         {/* Step 2 */}
@@ -1753,7 +1814,7 @@ function DeviceSetupPage() {
           <div style={{ padding:16,background:TH.surface,borderRadius:10,border:`1px solid ${TH.border}` }}>
             <div style={{ display:"flex",gap:12,alignItems:"center",marginBottom:14,flexWrap:"wrap" }}>
               <span style={{ fontSize:13,color:TH.muted }}>Target:</span>
-              <code style={{ color:TH.blue }}>{form.ip}:{form.port}</code>
+              <code style={{ color:TH.blue }}>{form.ip}:{form.port || "51211"}</code>
               <Badge color={form.ssl?"green":"amber"}>{form.ssl?"SSL/TLS":"No SSL"}</Badge>
             </div>
             <Btn onClick={runTest} disabled={testing} icon={testing?<span className="spin">⟳</span>:"🔌"}>{testing?"Testing…":"Test Connection"}</Btn>
@@ -1921,50 +1982,6 @@ function LogsPage({ onNav }) {
     }
     catch(e){ show(e.message,"error"); }
   };
-  const addSampleUnknownDenied = async () => {
-    try {
-      await api.logSimUnknownDenied();
-      setUnknownDeniedOnly(true);
-      setTodayOnly(true);
-      setPage(1);
-      reload();
-      show("Sample unknown denied event added.","success");
-    } catch (e) {
-      if (String(e?.message || "").toLowerCase().includes("not found")) {
-        const uid = `UNKNOWN-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2,6).toUpperCase()}`;
-        const svg = `<svg xmlns='http://www.w3.org/2000/svg' width='240' height='240'><rect width='100%' height='100%' fill='#0f172a'/><circle cx='120' cy='84' r='42' fill='#334155'/><rect x='48' y='136' width='144' height='72' rx='36' fill='#334155'/><text x='120' y='228' fill='#f8fafc' font-size='14' text-anchor='middle' font-family='Arial'>Unknown Face</text></svg>`;
-        const photo = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
-        const nowIso = new Date().toISOString();
-        const sample = {
-          _id: `local-${Date.now()}`,
-          eventType: "ACCESS_DENIED",
-          accessGranted: false,
-          granted: false,
-          employeeId: uid,
-          employeeName: uid,
-          zone: "Main Entrance",
-          device: "Demo Camera",
-          authMode: "Face Only",
-          confidence: 44,
-          processingMs: 182,
-          temperature: 36.8,
-          direction: "entry",
-          photo,
-          facePhoto: photo,
-          createdAt: nowIso,
-          timestamp: nowIso,
-          ts: nowIso,
-        };
-        setLive(prev => [sample, ...prev.slice(0, 99)]);
-        setUnknownDeniedOnly(true);
-        setTodayOnly(true);
-        setPage(1);
-        show("Sample added locally (backend route not available on active server).","info");
-        return;
-      }
-      show(e.message,"error");
-    }
-  };
   const enrollUnknownAsEmployee = async l => {
     try {
       const uid = String(l?.employeeId || l?.employeeName || l?.name || `UNKNOWN-${Date.now().toString(36).toUpperCase()}`).trim();
@@ -2016,7 +2033,7 @@ function LogsPage({ onNav }) {
   return (
     <div>
       <PageHeader title="Access Logs" sub={`${fNum(data?.total||0)} total events`}
-        action={<><Btn v="amber" sz="sm" onClick={addSampleUnknownDenied}>＋ Sample Unknown</Btn><Btn v="ghost" sz="sm" onClick={()=>doExport("excel")}>⬇ Excel</Btn><Btn v="ghost" sz="sm" onClick={()=>doExport("csv")}>⬇ CSV</Btn><Btn v="ghost" sz="xs" onClick={reload}>⟳</Btn></>}/>
+        action={<><Btn v="ghost" sz="sm" onClick={()=>doExport("excel")}>⬇ Excel</Btn><Btn v="ghost" sz="sm" onClick={()=>doExport("csv")}>⬇ CSV</Btn><Btn v="ghost" sz="xs" onClick={reload}>⟳</Btn></>}/>
       <div style={{ display:"flex",gap:10,marginBottom:16,flexWrap:"wrap",alignItems:"center" }}>
         <SearchBar value={search} onChange={e=>{setSearch(e.target.value);setPage(1);}} placeholder="Employee, zone, auth mode…" style={{ flex:"1 1 200px" }}/>
         <Sel value={filter} onChange={e=>{setFilter(e.target.value);setPage(1);}} style={{ width:150 }} options={[{value:"all",label:"All"},{value:"granted",label:"Granted"},{value:"denied",label:"Denied"}]}/>
@@ -4107,8 +4124,9 @@ function SettingsPage({ user, onNav }) {
           <KV label="Host"      value={mongoHost} mono/>
           <KV label="Database"  value="expo-fr" mono/>
           <KV label="Status"    value={mongoUp?"Connected":"Disconnected"} color={mongoUp?TH.green:TH.red}/>
-          <KV label="Employees" value={fNum(health?.employees)} mono/>
-          <KV label="Log Records" value={fNum(health?.totalLogs)} mono/>
+          <KV label="Employees" value={fNum(health?.counts?.employees ?? 0)} mono/>
+          <KV label="Visitors" value={fNum(health?.counts?.visitors ?? 0)} mono/>
+          <KV label="Log Records" value={fNum(health?.counts?.logs ?? 0)} mono/>
         </Card>
 
         <Card>
@@ -4128,12 +4146,12 @@ function SettingsPage({ user, onNav }) {
         </Card>
 
         <Card>
-          <div style={{ fontSize:14,fontWeight:700,color:TH.text,marginBottom:14 }}>Server</div>
-          <KV label="Model"   value={health?.server?.model||"Dell PowerEdge R440"}/>
-          <KV label="OS"      value={health?.server?.os||"Ubuntu 22.04 LTS"}/>
-          <KV label="Node.js" value={health?.server?.node||"v18 LTS"} mono/>
-          <KV label="Uptime"  value={health?.server?.uptime||"—"} mono/>
-          <KV label="Memory"  value={health?.server?.memory||"—"}/>
+          <div style={{ fontSize:14,fontWeight:700,color:TH.text,marginBottom:14 }}>API process</div>
+          <KV label="Hostname" value={health?.serverRuntime?.hostname ?? "—"} mono/>
+          <KV label="Platform" value={health?.serverRuntime?.platform ?? "—"} mono/>
+          <KV label="Node.js" value={health?.serverRuntime?.nodeVersion ?? "—"} mono/>
+          <KV label="Uptime" value={health?.serverRuntime?.uptimeSec != null ? formatProcUptime(health.serverRuntime.uptimeSec) : "—"} mono/>
+          <KV label="Memory (used/total)" value={health?.serverRuntime?.memory ?? "—"} mono/>
         </Card>
 
         <Card>
@@ -4209,24 +4227,70 @@ export default function App() {
     } catch { clearToken(); return null; }
   });
 
-  const [page,     setPage]     = useState("dashboard");
+  const [page,     setPage]     = useState(() => parseHashPage() || "dashboard");
   const [navOpen,  setNavOpen]  = useState(true);
   const [syncMsg,  setSyncMsg]  = useState(null);
   const [alertCount, setAlertCount] = useState(0);
   const mainRef = useRef(null);
 
-  // Verify token with server on mount
+  // Verify token with server on mount (same behavior as frontend/src/App.jsx)
   useEffect(() => {
-    if (!user) return;
-    api.me().then(u => { if (u) setUser(u); }).catch(() => { clearToken(); setUser(null); });
+    let cancelled = false;
+    (async () => {
+      if (!getToken()) return;
+      const maxAttempts = 4;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (cancelled) return;
+        if (attempt > 0) await new Promise((r) => setTimeout(r, 250 * attempt));
+        try {
+          const u = await api.me();
+          if (cancelled) return;
+          if (u) {
+            setUser(u);
+            return;
+          }
+          setUser(null);
+          return;
+        } catch {
+          /* transient — do not clearToken */
+        }
+      }
+      if (!cancelled && getToken()) {
+        console.warn("[session] /auth/me failed after retries; keeping session.");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Global logout event
   useEffect(() => {
-    const fn = () => { setUser(null); setPage("dashboard"); };
+    const fn = () => {
+      setUser(null);
+      setPage("dashboard");
+      try {
+        const u = new URL(window.location.href);
+        u.hash = "";
+        window.history.replaceState(null, "", u.pathname + u.search);
+      } catch {
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      }
+    };
     window.addEventListener("acs:logout", fn);
     return () => window.removeEventListener("acs:logout", fn);
   }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    if (!allowedPage(user, page)) {
+      setPage("dashboard");
+      window.history.replaceState(null, "", hashForPage("dashboard"));
+      return;
+    }
+    const want = hashForPage(page);
+    if (window.location.hash !== want) window.history.replaceState(null, "", want);
+  }, [user, page]);
 
   // Offline sync
   const online = useOfflineSync(useCallback(msg => {
@@ -4291,12 +4355,28 @@ export default function App() {
     <ToastProvider>
       <style>{GCSS}</style>
       {!user ? (
-        <LoginPage onLogin={u=>{ setUser(u); setPage("dashboard"); }}/>
+        <LoginPage onLogin={u=>{
+          const fromHash = parseHashPage() || "dashboard";
+          const next = allowedPage(u, fromHash) ? fromHash : "dashboard";
+          setUser(u);
+          setPage(next);
+          window.history.replaceState(null, "", hashForPage(next));
+        }}/>
       ) : (
         <div style={{ display:"flex", height:"100vh", overflow:"hidden", background:TH.bg }}>
           <Sidebar page={page} onNav={nav} user={user} open={navOpen} onToggle={()=>setNavOpen(o=>!o)} alertCount={alertCount}/>
           <div style={{ flex:1, display:"flex", flexDirection:"column", overflow:"hidden", minWidth:0 }}>
-            <TopBar page={page} user={user} onLogout={()=>{setUser(null);setPage("dashboard");}} online={online} onNav={nav}/>
+            <TopBar page={page} user={user} onLogout={()=>{
+              setUser(null);
+              setPage("dashboard");
+              try {
+                const u = new URL(window.location.href);
+                u.hash = "";
+                window.history.replaceState(null, "", u.pathname + u.search);
+              } catch {
+                window.history.replaceState(null, "", window.location.pathname + window.location.search);
+              }
+            }} online={online} onNav={nav}/>
             <OfflineBanner online={online} syncMsg={syncMsg}/>
             <main ref={mainRef} style={{ flex:1, overflowY:"auto", padding:22, background:TH.bg, backgroundImage:"radial-gradient(900px 420px at 85% -20%, rgba(77,138,240,.14), transparent 62%), radial-gradient(760px 360px at -20% 0%, rgba(0,212,255,.08), transparent 60%), repeating-linear-gradient(135deg, rgba(255,255,255,.02) 0 1px, transparent 1px 7px)" }}>
               <div className="fade-page" key={page}>

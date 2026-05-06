@@ -208,6 +208,8 @@ or for local run, check backend terminal output.
   - live scan photo (if provided by event)
   - enrolled photo (if found in employee/visitor record)
   - fallback generated image when none available
+- Access Logs and FR Monitor support date range filters plus AI insight actions.
+- Device placement (`entry`/`exit`) is part of setup/edit and drives on-premise logic.
 
 ---
 
@@ -385,4 +387,79 @@ Gemini must confirm these before final deployment:
 5. Is SMTP required immediately for attendance emailing?
 
 If any answer is unknown, Gemini should proceed with base stack and clearly print what remains pending.
+
+---
+
+## 16) Finalized Features (Production Baseline)
+
+The following features are now part of the production baseline and must be preserved:
+
+1. **Bulk face enrollment (remote) with Excel support**
+   - Supports employee data rows and image-based enrollment workflow.
+   - Accepts row photos via:
+     - embedded Excel row images, or
+     - `photoBase64` / image data URL column, or
+     - separate uploaded files mapped by pass/name.
+   - Provides:
+     - sample template download,
+     - failed rows export,
+     - requeue failed only,
+     - one-click retry for failed rows,
+     - retry counters (`Failed`, `Ready to retry`).
+
+2. **Full backup/restore in Settings**
+   - Backup download exports all non-system Mongo collections.
+   - Restore upload supports complete replacement restore for included collections.
+   - Restore preview modal shows:
+     - collection names,
+     - per-collection row counts,
+     - impact indicators (small/large/very large via green/amber/red).
+
+3. **Dashboard and access behavior**
+   - `Granted Today` card split into unique employees + total grants.
+   - `On Premises` reflects employees currently inside based on latest granted direction.
+   - Device warning/offline behavior aligns with health + issue state.
+
+4. **Date handling baseline**
+   - App standard date display: `dd/mm/yy`.
+   - Input parsing supports `dd/mm/yy` and `dd/mm/yyyy` safely.
+
+---
+
+## 17) Production Deployment Command (Canonical)
+
+Use this exact command sequence for final production rollouts:
+
+```bash
+cd /path/to/Expo-FR
+./deploy.sh --down-first
+docker compose -f docker-compose.prod.yml ps
+curl -fsS http://localhost:4000/api/health
+curl -fsS http://localhost:4000/api/ready
+curl -fsS http://localhost:5173 >/dev/null
+```
+
+If AI is required:
+
+```bash
+cd /path/to/Expo-FR
+./deploy.sh --ai --pull-model llama3.2 --down-first
+```
+
+---
+
+## 18) Final Smoke Tests (Must Pass)
+
+After production deploy:
+
+1. Login works and dashboard loads.
+2. Settings -> Backup Data downloads JSON.
+3. Settings -> Upload Restore Backup shows preview modal with collection counts and colors.
+4. Face Enrollment -> Bulk / remote:
+   - sample template downloads,
+   - sheet upload parses rows,
+   - failed rows export works,
+   - retry/requeue actions work.
+5. Access Logs and FR Monitor filters function with `dd/mm/yy`.
+6. `docker compose -f docker-compose.prod.yml ps` shows healthy services.
 

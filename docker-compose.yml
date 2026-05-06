@@ -7,6 +7,12 @@ services:
       - "27017:27017"
     volumes:
       - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'db.adminCommand({ ping: 1 }).ok' | grep 1 >/dev/null"]
+      interval: 20s
+      timeout: 8s
+      retries: 5
+      start_period: 20s
 
   ollama:
     image: ollama/ollama:latest
@@ -29,14 +35,18 @@ services:
     environment:
       - PORT=4000
       - MONGODB_URI=mongodb://mongo:27017/expo-fr
-      - OLLAMA_HOST=${OLLAMA_HOST:-http://ollama:11434}
+      # Must be the Compose service name from *inside* the backend container — not localhost (that is this container).
+      - OLLAMA_HOST=http://ollama:11434
       - GSDK_SIDECAR_URL=http://gsdk-sidecar:4500
       - GSDK_GATEWAY=${GSDK_GATEWAY:-}
       - GSDK_USE_SSL=${GSDK_USE_SSL:-false}
       - GSDK_DEVICE_PORT=${GSDK_DEVICE_PORT:-51211}
+      - VISITOR_QR_STORAGE_DIR=/app/data/visitor-qr-codes
+    volumes:
+      - ./data/visitor-qr-codes:/app/data/visitor-qr-codes
     depends_on:
       mongo:
-        condition: service_started
+        condition: service_healthy
       ollama:
         condition: service_started
         required: false
@@ -45,6 +55,13 @@ services:
         required: false
     ports:
       - "4000:4000"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4000/api/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 20s
+      timeout: 8s
+      retries: 5
+      start_period: 25s
+    stop_grace_period: 30s
 
   frontend:
     build:
@@ -55,6 +72,12 @@ services:
       - backend
     ports:
       - "5173:5173"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:5173').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 25s
+      timeout: 8s
+      retries: 5
+      start_period: 25s
 
   gsdk-sidecar:
     build:
@@ -68,8 +91,25 @@ services:
       - GSDK_GATEWAY=${GSDK_GATEWAY:-}
       - GSDK_USE_SSL=${GSDK_USE_SSL:-false}
       - GSDK_DEVICE_PORT=${GSDK_DEVICE_PORT:-51211}
+      - GSDK_RPC_PORT=${GSDK_RPC_PORT:-4100}
+      - GSDK_TLS_CA=/opt/gateway-cert/ca.crt
+      - SUPREMA_ACCESS_GROUP_IDS=${SUPREMA_ACCESS_GROUP_IDS:-}
+      - GSDK_DEFAULT_AUTH_GROUP=${GSDK_DEFAULT_AUTH_GROUP:-0}
+    volumes:
+      - ./gateway-runtime/cert:/opt/gateway-cert:ro
+      - ./gsdk-sidecar/server.js:/app/server.js:ro
+      - ./gsdk-sidecar/face_pb.js:/opt/gsdk/g-sdk-1.9.0/client/node/biostar/service/face_pb.js:ro
+      - ./g-sdk-1.9.0/client/node/biostar/service/user_pb.js:/opt/gsdk/g-sdk-1.9.0/client/node/biostar/service/user_pb.js:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "4500:4500"
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:4500/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 20s
+      timeout: 8s
+      retries: 5
+      start_period: 25s
 
 volumes:
   mongo_data:
